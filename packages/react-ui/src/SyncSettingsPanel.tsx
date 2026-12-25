@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   getSyncPresetGroupLabel,
   getSyncProviderLabel,
   getSyncTargetTypeLabel,
   isLocalDirSupportedOnPlatform,
+  isTargetConfigured,
   type SyncDirection,
   type SyncPolicyConfig,
   type SyncTargetConfig,
@@ -47,6 +48,12 @@ export interface SyncSettingsPanelProps extends UseSyncTargetsOptions {
   onLegacyCleaned?: (targetId: string, deleted: string[]) => void;
   /** Optional entry to the pairing dialog; rendered in the header only when provided. */
   onOpenPairing?: () => void;
+  /** Optional single-target sync callback (shows per-card "同步" button when provided). */
+  onSyncTarget?: (targetId: string) => void | Promise<unknown>;
+  /** Optional full consistency verification callback (`全量校验`, bypasses ETag cache). */
+  onFullVerify?: () => void | Promise<unknown>;
+  /** Target editing save behavior: `'immediate'` updates live (cursor-safe via local buffer); `'draft'` holds local edits until clicking 保存. Default `'immediate'`. */
+  editSaveMode?: 'immediate' | 'draft';
   title?: string;
   disableAutoStyles?: boolean;
 }
@@ -116,18 +123,67 @@ function Switch({ checked, onChange, label, description, disabled }: SwitchProps
   );
 }
 
+function formatEndpointSummary(t: SyncTargetConfig): string {
+  if (t.type === 'webdav') {
+    const u = t.webdav_url?.trim() || '未填写地址';
+    return t.webdav_user?.trim() ? `${u} · ${t.webdav_user.trim()}` : u;
+  }
+  if (t.type === 'local_dir') {
+    return t.local_dir?.trim() || '未选择本地目录';
+  }
+  if (t.type === 's3') {
+    const ep = t.s3_endpoint?.trim() || '未填写 Endpoint';
+    return t.s3_bucket?.trim() ? `${ep} / ${t.s3_bucket.trim()}` : ep;
+  }
+  const u = t.server_url?.trim() || '未填写服务器地址';
+  return t.server_username?.trim() ? `${u} · @${t.server_username.trim()}` : u;
+}
+
+/**
+ * Cursor-safe text input that maintains a synchronous local draft while focused,
+ * preventing focus loss and cursor jumps to the end when host apps persist via async IPC / IndexedDB.
+ */
 function Field(props: { label: string; value: string | undefined; onChange: (v: string) => void; type?: string; placeholder?: string }) {
+  const external = props.value ?? '';
+  const [draft, setDraft] = useState(external);
+  const focusedRef = useRef(false);
+  const lastEmittedRef = useRef(external);
+
+  useEffect(() => {
+    if (!focusedRef.current || external !== lastEmittedRef.current) {
+      // Only overwrite local draft if not actively typing, OR if an external action (preset/QR/reset) replaced the value
+      if (!focusedRef.current) {
+        setDraft(external);
+        lastEmittedRef.current = external;
+      }
+    }
+  }, [external]);
+
   return (
     <label className="ssk-field">
       {props.label}
       <input
         className="ssk-input"
         type={props.type ?? 'text'}
-        value={props.value ?? ''}
+        value={draft}
         placeholder={props.placeholder}
         autoComplete="off"
         spellCheck={false}
-        onChange={(e) => props.onChange(e.target.value)}
+        onFocus={() => {
+          focusedRef.current = true;
+        }}
+        onBlur={() => {
+          focusedRef.current = false;
+          if (draft !== external) {
+            setDraft(external);
+          }
+        }}
+        onChange={(e) => {
+          const next = e.target.value;
+          setDraft(next);
+          lastEmittedRef.current = next;
+          props.onChange(next);
+        }}
       />
     </label>
   );
@@ -175,15 +231,52 @@ interface TargetCardProps {
   target: SyncTargetConfig;
   hook: UseSyncTargetsResult;
   features: Required<SyncSettingsFeatures>;
+  editSaveMode: 'immediate' | 'draft';
+  onSyncTarget?: (targetId: string) => void | Promise<unknown>;
   classNames?: SyncSettingsClassNames;
   footer?: ReactNode;
 }
 
-function TargetCard({ target, hook, features, classNames, footer }: TargetCardProps) {
+function TargetCard({ target, hook, features, editSaveMode, onSyncTarget, classNames, footer }: TargetCardProps) {
   const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState<SyncTargetConfig>(target);
+  const [syncingOne, setSyncingOne] = useState(false);
+
+  useEffect(() => {
+    if (!open) setDraft(target);
+  }, [target, open]);
+
+  const activeTarget = editSaveMode === 'draft' && open ? draft : target;
+  const applyPatch = (patch: Partial<SyncTargetConfig>) => {
+    if (editSaveMode === 'draft') {
+      setDraft((prev) => ({ ...prev, ...patch }));
+    } else {
+      hook.updateTarget(target.id, patch);
+    }
+  };
+  const saveDraft = () => {
+    hook.updateTarget(target.id, {
+      ...draft,
+      name: draft.name.trim() || target.name,
+      webdav_url: draft.webdav_url?.trim(),
+      webdav_user: draft.webdav_user?.trim(),
+      s3_endpoint: draft.s3_endpoint?.trim(),
+      s3_bucket: draft.s3_bucket?.trim(),
+      s3_region: draft.s3_region?.trim(),
+      server_url: draft.server_url?.trim(),
+      local_dir: draft.local_dir?.trim(),
+    });
+    setOpen(false);
+  };
+  const cancelDraft = () => {
+    setDraft(target);
+    setOpen(false);
+  };
+
   const result = hook.testResults[target.id];
   const testing = hook.testingTargetId === target.id;
   const badge = statusBadge(target);
+  const configured = isTargetConfigured(target);
   const last = formatTime(target.last_synced_at);
   const showAttachments = features.attachments;
   const showPrivacy = features.privacyMode;
@@ -193,11 +286,15 @@ function TargetCard({ target, hook, features, classNames, footer }: TargetCardPr
       <div className="ssk-card-head">
         <div style={{ minWidth: 0 }}>
           <p className="ssk-card-name">{target.name}</p>
+          <p className="ssk-hint" style={{ margin: '2px 0 4px', wordBreak: 'break-all' }}>
+            {formatEndpointSummary(target)}
+          </p>
           <div className="ssk-meta">
             <span className="ssk-badge">{getSyncTargetTypeLabel(target.type)}</span>
             {target.provider && target.provider !== 'custom' ? <span className="ssk-badge">{getSyncProviderLabel(target.provider)}</span> : null}
             <span className="ssk-badge">{DIRECTION_LABEL[target.direction]}</span>
             <span className="ssk-badge" data-tone={badge.tone}>{badge.text}</span>
+            {!configured ? <span className="ssk-badge" data-tone="warning">配置未完整</span> : null}
           </div>
         </div>
         <button
@@ -224,10 +321,36 @@ function TargetCard({ target, hook, features, classNames, footer }: TargetCardPr
       ) : null}
 
       <div className="ssk-actions">
-        <button type="button" className={cx('ssk-btn', classNames?.button)} disabled={testing} onClick={() => void hook.testTargetConnection(target)}>
+        <button type="button" className={cx('ssk-btn', classNames?.button)} disabled={testing} onClick={() => void hook.testTargetConnection(activeTarget)}>
           {testing ? '测试中…' : '测试连接'}
         </button>
-        <button type="button" className={cx('ssk-btn', classNames?.button)} data-variant="ghost" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        {onSyncTarget ? (
+          <button
+            type="button"
+            className={cx('ssk-btn', classNames?.button)}
+            disabled={syncingOne || !configured}
+            onClick={async () => {
+              setSyncingOne(true);
+              try {
+                await onSyncTarget(target.id);
+              } finally {
+                setSyncingOne(false);
+              }
+            }}
+          >
+            {syncingOne ? '同步中…' : '立即同步'}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={cx('ssk-btn', classNames?.button)}
+          data-variant="ghost"
+          aria-expanded={open}
+          onClick={() => {
+            if (!open) setDraft(target);
+            setOpen((v) => !v);
+          }}
+        >
           {open ? '收起' : '编辑'}
         </button>
         <button type="button" className={cx('ssk-btn', classNames?.button)} data-variant="danger" onClick={() => hook.removeTarget(target.id)}>
@@ -238,13 +361,13 @@ function TargetCard({ target, hook, features, classNames, footer }: TargetCardPr
       {open ? (
         <div className="ssk-fields" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="ssk-fields">
-            <Field label="名称" value={target.name} onChange={(v) => hook.updateTarget(target.id, { name: v })} />
+            <Field label="名称" value={activeTarget.name} onChange={(v) => applyPatch({ name: v })} />
             <label className="ssk-field">
               同步方向
               <select
                 className="ssk-select"
-                value={target.direction}
-                onChange={(e) => hook.updateTarget(target.id, { direction: e.target.value as SyncDirection })}
+                value={activeTarget.direction}
+                onChange={(e) => applyPatch({ direction: e.target.value as SyncDirection })}
               >
                 {(Object.keys(DIRECTION_LABEL) as SyncDirection[]).map((d) => (
                   <option key={d} value={d}>{DIRECTION_LABEL[d]}</option>
@@ -252,28 +375,38 @@ function TargetCard({ target, hook, features, classNames, footer }: TargetCardPr
               </select>
             </label>
           </div>
-          <TargetFields target={target} onPatch={(p) => hook.updateTarget(target.id, p)} />
+          <TargetFields target={activeTarget} onPatch={applyPatch} />
           {showAttachments ? (
             <Switch
               label="同步附件"
               description="图片与文件将一并同步，占用更多空间"
-              checked={target.sync_attachments}
-              onChange={(v) => hook.updateTarget(target.id, { sync_attachments: v })}
+              checked={activeTarget.sync_attachments}
+              onChange={(v) => applyPatch({ sync_attachments: v })}
             />
           ) : null}
           {showPrivacy ? (
             <Switch
               label="完全端到端加密"
               description="关闭时仅加密认证信息，数据保持可读以便在网盘中查看"
-              checked={target.privacy_mode === 'full_e2ee'}
-              onChange={(v) => hook.updateTarget(target.id, { privacy_mode: v ? 'full_e2ee' : 'plain_vault_enc_auth' })}
+              checked={activeTarget.privacy_mode === 'full_e2ee'}
+              onChange={(v) => applyPatch({ privacy_mode: v ? 'full_e2ee' : 'plain_vault_enc_auth' })}
             />
           ) : null}
           <Switch
             label="包含在“全部同步”中"
-            checked={target.include_in_sync_all}
-            onChange={(v) => hook.updateTarget(target.id, { include_in_sync_all: v })}
+            checked={activeTarget.include_in_sync_all}
+            onChange={(v) => applyPatch({ include_in_sync_all: v })}
           />
+          {editSaveMode === 'draft' ? (
+            <div className="ssk-actions">
+              <button type="button" className={cx('ssk-btn', classNames?.button)} data-variant="primary" onClick={saveDraft}>
+                保存更改
+              </button>
+              <button type="button" className={cx('ssk-btn', classNames?.button)} data-variant="ghost" onClick={cancelDraft}>
+                取消
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
       {footer}
@@ -320,7 +453,20 @@ function PresetDialog(props: {
 }
 
 export function SyncSettingsPanel(props: SyncSettingsPanelProps) {
-  const { features: featureProps, slots, classNames, legacyTargetIds, onLegacyCleaned, onOpenPairing, title = '数据同步', disableAutoStyles, ...hookOptions } = props;
+  const {
+    features: featureProps,
+    slots,
+    classNames,
+    legacyTargetIds,
+    onLegacyCleaned,
+    onOpenPairing,
+    onSyncTarget,
+    onFullVerify,
+    editSaveMode = 'immediate',
+    title = '数据同步',
+    disableAutoStyles,
+    ...hookOptions
+  } = props;
   const features: Required<SyncSettingsFeatures> = {
     attachments: featureProps?.attachments ?? true,
     privacyMode: featureProps?.privacyMode ?? true,
@@ -374,6 +520,9 @@ export function SyncSettingsPanel(props: SyncSettingsPanelProps) {
         </div>
         <div className="ssk-actions">
           {slots?.headerExtra}
+          {onFullVerify ? (
+            <button type="button" className={cx('ssk-btn', classNames?.button)} data-variant="ghost" onClick={() => void onFullVerify()}>全量校验</button>
+          ) : null}
           {onOpenPairing ? (
             <button type="button" className={cx('ssk-btn', classNames?.button)} onClick={onOpenPairing}>设备配对</button>
           ) : null}
@@ -402,6 +551,8 @@ export function SyncSettingsPanel(props: SyncSettingsPanelProps) {
               target={t}
               hook={hook}
               features={features}
+              editSaveMode={editSaveMode}
+              onSyncTarget={onSyncTarget}
               classNames={classNames}
               footer={slots?.targetFooter?.(t)}
             />

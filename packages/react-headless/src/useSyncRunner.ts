@@ -33,7 +33,8 @@ export interface UseSyncRunnerResult {
   lastResult: SyncAllResult | undefined;
   migrationReports: Record<string, MigrationReport>;
   syncAll: (force?: boolean) => Promise<SyncAllResult>;
-  syncTarget: (targetId: string) => Promise<SyncTargetRunResult | undefined>;
+  fullVerify: () => Promise<SyncAllResult>;
+  syncTarget: (targetId: string, options?: { fullPull?: boolean; queueIfBusy?: boolean }) => Promise<SyncTargetRunResult | undefined>;
   pullAuthBeforeLogin: () => Promise<PullAuthResult>;
   notifyLocalChange: () => void;
   clearCooldown: () => void;
@@ -126,21 +127,30 @@ export function useSyncRunner(options: UseSyncRunnerOptions): UseSyncRunnerResul
   const cooldownRemainingSec = cooldownUntil > 0 ? Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)) : 0;
 
   const syncAll = useCallback(
-    async (force = true) => scheduler.syncNow(force),
+    async (force = true) => scheduler.syncNow({ force, fullPull: false, queueIfBusy: force }),
+    [scheduler],
+  );
+
+  const fullVerify = useCallback(
+    async () => scheduler.syncNow({ force: true, fullPull: true, queueIfBusy: true }),
     [scheduler],
   );
 
   const syncTarget = useCallback(
-    async (targetId: string) => {
+    async (targetId: string, opts?: { fullPull?: boolean; queueIfBusy?: boolean }) => {
       const target = targetsRef.current.find((t) => t.id === targetId);
       if (!target) return undefined;
-      const result = await engine.syncSingleTarget(target, { force: false });
+      scheduler.clearCooldown();
+      const result = await engine.syncSingleTarget(target, {
+        force: Boolean(opts?.fullPull),
+        queueIfBusy: opts?.queueIfBusy !== false,
+      });
       collectMigrations([result]);
       const at = new Date().toISOString();
       setSingleResult({ ok: result.ok, started_at: at, finished_at: at, results: [result] });
       return result;
     },
-    [engine, collectMigrations],
+    [engine, scheduler, collectMigrations],
   );
 
   const pullAuthBeforeLogin = useCallback(() => engine.pullAuthBeforeLogin(targetsRef.current), [engine]);
@@ -159,6 +169,7 @@ export function useSyncRunner(options: UseSyncRunnerOptions): UseSyncRunnerResul
     lastResult,
     migrationReports,
     syncAll,
+    fullVerify,
     syncTarget,
     pullAuthBeforeLogin,
     notifyLocalChange,

@@ -4,6 +4,7 @@
 import { createCoreStorageAdapter } from '../adapters';
 import {
   base64ToBytes,
+  canonicalAuthSnapshotHash,
   decryptChunkedBinary,
   decryptJsonWithKey,
   encryptChunkedBinary,
@@ -13,6 +14,7 @@ import {
 } from '../crypto';
 import { buildAppSyncPaths, normalizeAppId, type AppSyncPaths } from '../layout';
 import { SimpleSyncMigrator } from '../migrator';
+import { normalizeTargetEndpoint } from '../presets';
 import {
   SIMPLE_SYNC_LAYOUT_VERSION,
   SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL,
@@ -57,6 +59,8 @@ export interface SyncRunOptions {
   phase?: SyncPhase;
   /** Bypass hash/ETag gates (re-pull every shard, re-push everything). */
   force?: boolean;
+  /** When another sync is already in flight, queue behind it instead of immediately skipping. */
+  queueIfBusy?: boolean;
 }
 
 export interface SimpleSyncEngineOptions {
@@ -65,6 +69,14 @@ export interface SimpleSyncEngineOptions {
   fetchFn?: FetchLike;
   migrator?: SimpleSyncMigrator;
   now?: () => Date;
+  /** Strictly block all pushes whenever `delegate.getCurrentUsername()` is null, even if `auth.members` is empty. */
+  requireAuthForPush?: boolean;
+  /** Allow pushing even when `delegate.getCurrentUsername()` is null and `auth.members` is non-empty (default `false` to prevent unauthenticated fresh devices from overwriting cloud accounts). */
+  allowUnauthenticatedPush?: boolean;
+  /** Optional delay (ms) between consecutive shard/attachment PUTs to soften WebDAV rate limits (default `0`). */
+  uploadThrottleMs?: number;
+  /** Automatically delete obsolete own-device shards no longer listed by `listSyncScopes()` (default `true`). */
+  gcSupersededShards?: boolean;
 }
 
 export interface PullAuthResult {
@@ -77,9 +89,17 @@ interface TargetSession {
   target: SyncTargetConfig;
   adapter: ISyncStorageAdapter;
   paths: AppSyncPaths;
+  /** Endpoint-bound cache key (`<target.id>@<endpointHash12>`) so editing target URL/bucket/dir automatically invalidates stale caches. */
+  cacheScope: string;
   result: SyncTargetRunResult;
   startedAt: number;
   migration?: MigrationReport;
+  /** Whether the remote auth file was observed during pull (false on 404). */
+  remoteAuthExists: boolean;
+  /** Canonical hash of the remote auth snapshot observed during pull (null when 404 or 304 not-modified). */
+  remoteAuthHash: string | null;
+  /** Whether pull received 304 Not Modified for auth. */
+  remoteAuthNotModified: boolean;
   /** Whether anything remote has changed during this session (for meta gating). */
   failed: boolean;
 }
@@ -103,7 +123,12 @@ export class SimpleSyncEngine {
   private readonly adapterFactory: (target: SyncTargetConfig) => ISyncStorageAdapter | Promise<ISyncStorageAdapter>;
   private readonly migrator: SimpleSyncMigrator;
   private readonly nowFn: () => Date;
+  private readonly requireAuthForPush: boolean;
+  private readonly allowUnauthenticatedPush: boolean;
+  private readonly uploadThrottleMs: number;
+  private readonly gcSupersededShards: boolean;
   private syncInFlight = false;
+  private activePromise: Promise<unknown> | null = null;
 
   constructor(delegateOrOptions: ISyncAppDelegate | SimpleSyncEngineOptions, extra: Partial<SimpleSyncEngineOptions> = {}) {
     const opts: SimpleSyncEngineOptions = isDelegate(delegateOrOptions)
@@ -111,6 +136,10 @@ export class SimpleSyncEngine {
       : { ...extra, ...delegateOrOptions };
     this.delegate = opts.delegate;
     this.nowFn = opts.now ?? (() => new Date());
+    this.requireAuthForPush = Boolean(opts.requireAuthForPush);
+    this.allowUnauthenticatedPush = Boolean(opts.allowUnauthenticatedPush);
+    this.uploadThrottleMs = Math.max(0, Number(opts.uploadThrottleMs ?? 0));
+    this.gcSupersededShards = opts.gcSupersededShards !== false;
     this.migrator = opts.migrator ?? new SimpleSyncMigrator({ now: this.nowFn });
     this.adapterFactory = opts.adapterFactory ?? ((t) => createCoreStorageAdapter(t, opts.fetchFn));
   }
@@ -143,6 +172,10 @@ export class SimpleSyncEngine {
 
   async syncSingleTarget(target: SyncTargetConfig, options: SyncRunOptions = {}): Promise<SyncTargetRunResult> {
     if (this.syncInFlight) {
+      if (options.queueIfBusy && this.activePromise) {
+        await this.activePromise.catch(() => undefined);
+        return this.syncSingleTarget(target, { ...options, queueIfBusy: false });
+      }
       return this.baseResult(target, {
         ok: false,
         skipped_unchanged: true,
@@ -150,22 +183,31 @@ export class SimpleSyncEngine {
       });
     }
     this.syncInFlight = true;
-    try {
-      const phase = options.phase ?? 'full';
-      const session = await this.openSession(target);
-      if ('ok' in session) return session;
-      if (phase !== 'push') await this.runGuarded(session, () => this.pull(session, options));
-      if (phase !== 'pull' && !session.failed) await this.runGuarded(session, () => this.push(session, options));
-      return this.finish(session);
-    } finally {
-      this.syncInFlight = false;
-    }
+    const task = (async (): Promise<SyncTargetRunResult> => {
+      try {
+        const phase = options.phase ?? 'full';
+        const session = await this.openSession(target);
+        if ('ok' in session) return session;
+        if (phase !== 'push') await this.runGuarded(session, () => this.pull(session, options));
+        if (phase !== 'pull' && !session.failed) await this.runGuarded(session, () => this.push(session, options));
+        return this.finish(session);
+      } finally {
+        this.syncInFlight = false;
+        this.activePromise = null;
+      }
+    })();
+    this.activePromise = task;
+    return task;
   }
 
   /** Phase A: serial Pull convergence per target. Phase B: concurrent Push, failures isolated. */
   async syncAll(targets: readonly SyncTargetConfig[], options: SyncRunOptions = {}): Promise<SyncAllResult> {
     const startedAt = isoNow(this.nowFn());
     if (this.syncInFlight) {
+      if (options.queueIfBusy && this.activePromise) {
+        await this.activePromise.catch(() => undefined);
+        return this.syncAll(targets, { ...options, queueIfBusy: false });
+      }
       return { ok: false, started_at: startedAt, finished_at: isoNow(this.nowFn()), results: [], skipped_reason: 'in_flight' };
     }
     const active = this.activeTargets(targets);
@@ -174,31 +216,36 @@ export class SimpleSyncEngine {
     }
 
     this.syncInFlight = true;
-    try {
-      const phase = options.phase ?? 'full';
-      const sessions: Array<TargetSession | SyncTargetRunResult> = [];
-      for (const target of active) {
-        const session = await this.openSession(target);
-        sessions.push(session);
-        if ('ok' in session) continue;
-        if (phase !== 'push') await this.runGuarded(session, () => this.pull(session, options));
+    const task = (async (): Promise<SyncAllResult> => {
+      try {
+        const phase = options.phase ?? 'full';
+        const sessions: Array<TargetSession | SyncTargetRunResult> = [];
+        for (const target of active) {
+          const session = await this.openSession(target);
+          sessions.push(session);
+          if ('ok' in session) continue;
+          if (phase !== 'push') await this.runGuarded(session, () => this.pull(session, options));
+        }
+        const results = await Promise.all(
+          sessions.map(async (s) => {
+            if ('ok' in s) return s;
+            if (phase !== 'pull' && !s.failed) await this.runGuarded(s, () => this.push(s, options));
+            return this.finish(s);
+          }),
+        );
+        return {
+          ok: results.every((r) => r.ok),
+          started_at: startedAt,
+          finished_at: isoNow(this.nowFn()),
+          results,
+        };
+      } finally {
+        this.syncInFlight = false;
+        this.activePromise = null;
       }
-      const results = await Promise.all(
-        sessions.map(async (s) => {
-          if ('ok' in s) return s;
-          if (phase !== 'pull' && !s.failed) await this.runGuarded(s, () => this.push(s, options));
-          return this.finish(s);
-        }),
-      );
-      return {
-        ok: results.every((r) => r.ok),
-        started_at: startedAt,
-        finished_at: isoNow(this.nowFn()),
-        results,
-      };
-    } finally {
-      this.syncInFlight = false;
-    }
+    })();
+    this.activePromise = task;
+    return task;
   }
 
   // ============================================================
@@ -237,7 +284,21 @@ export class SimpleSyncEngine {
     try {
       const adapter = await this.adapterFactory(target);
       const paths = buildAppSyncPaths(this.delegate.appId);
-      return { target, adapter, paths, result: this.baseResult(target), startedAt: t0, failed: false };
+      const endpointNorm = normalizeTargetEndpoint(target) || `${target.type}:${target.id}`;
+      const epHash = (await sha256Hex(endpointNorm)).slice(0, 12);
+      const cacheScope = `${target.id}@${epHash}`;
+      return {
+        target,
+        adapter,
+        paths,
+        cacheScope,
+        result: this.baseResult(target),
+        startedAt: t0,
+        remoteAuthExists: false,
+        remoteAuthHash: null,
+        remoteAuthNotModified: false,
+        failed: false,
+      };
     } catch (e) {
       const err = this.toError(e, target);
       return this.baseResult(target, {
@@ -310,10 +371,9 @@ export class SimpleSyncEngine {
   // ============================================================
 
   private async pull(s: TargetSession, options: SyncRunOptions): Promise<void> {
-    const { adapter, paths, target, result } = s;
+    const { adapter, paths, target, result, cacheScope } = s;
     const delegate = this.delegate;
     const force = Boolean(options.force);
-    const targetId = target.id;
     const now = this.nowFn();
 
     // Protocol guard FIRST: protect newer-generation data from older clients.
@@ -334,32 +394,42 @@ export class SimpleSyncEngine {
     }
     if (target.direction === 'push_only') return;
 
-    // ---- auth ----
-    const authRead = await this.readTracked(adapter, targetId, paths.authMembers, force);
+    // ---- auth (record observed remote canonical hash for self-healing push!) ----
+    const authRead = await this.readTracked(adapter, cacheScope, paths.authMembers, force);
     if (authRead.data) {
       const snap = parseJsonBytes<AuthSnapshot>(authRead.data);
       if (snap && Array.isArray(snap.members)) {
+        const remoteAuthCanon = await canonicalAuthSnapshotHash(snap);
+        s.remoteAuthExists = true;
+        s.remoteAuthHash = remoteAuthCanon;
+        s.remoteAuthNotModified = false;
         result.pulled_records += Number(await delegate.mergeAuthSnapshot(snap)) || 0;
-        await this.rememberEtag(targetId, paths.authMembers, authRead.etag);
+        await this.rememberEtag(cacheScope, paths.authMembers, authRead.etag);
         const exported = await delegate.exportAuthSnapshot();
-        if ((await stableHash(exported)) === (await stableHash(snap))) {
-          await delegate.setSyncState(`pushed_auth:${targetId}`, await stableHash(exported));
+        const localAuthCanon = await canonicalAuthSnapshotHash(exported);
+        if (localAuthCanon === remoteAuthCanon) {
+          await delegate.setSyncState(`pushed_auth:${cacheScope}`, localAuthCanon);
         }
       }
-    } else if (!authRead.unchanged && !s.migration?.migrated) {
-      // Legacy dual-read fallback for authentication (older peers not migrated yet is handled by migrator).
+    } else if (authRead.unchanged) {
+      s.remoteAuthExists = true;
+      s.remoteAuthNotModified = true;
+    } else {
+      s.remoteAuthExists = false;
+      s.remoteAuthHash = null;
+      s.remoteAuthNotModified = false;
     }
 
     // ---- app settings ----
     if (delegate.mergeAppSettings) {
-      const r = await this.readTracked(adapter, targetId, paths.appSettings, force);
+      const r = await this.readTracked(adapter, cacheScope, paths.appSettings, force);
       const remote = parseJsonBytes<Record<string, unknown>>(r.data);
       if (remote) {
         if (await delegate.mergeAppSettings(remote)) result.pulled_records += 1;
-        await this.rememberEtag(targetId, paths.appSettings, r.etag);
+        await this.rememberEtag(cacheScope, paths.appSettings, r.etag);
         const exported = delegate.exportAppSettings ? await delegate.exportAppSettings() : null;
         if (exported && (await stableHash(exported)) === (await stableHash(remote))) {
-          await delegate.setSyncState(`pushed_settings:${targetId}`, await stableHash(exported));
+          await delegate.setSyncState(`pushed_settings:${cacheScope}`, await stableHash(exported));
         }
       }
     }
@@ -367,16 +437,16 @@ export class SimpleSyncEngine {
     // ---- secrets ----
     const keys = delegate.getUnlockedKeys();
     if (delegate.mergeSecrets && keys) {
-      const r = await this.readTracked(adapter, targetId, paths.secretsEnc, force);
+      const r = await this.readTracked(adapter, cacheScope, paths.secretsEnc, force);
       const env = parseJsonBytes<AesGcmEnvelope>(r.data);
       if (env && typeof env.iv === 'string') {
         try {
           const remote = await decryptJsonWithKey<Record<string, unknown>>(env, base64ToBytes(keys.umkB64));
           if (await delegate.mergeSecrets(remote)) result.pulled_records += 1;
-          await this.rememberEtag(targetId, paths.secretsEnc, r.etag);
+          await this.rememberEtag(cacheScope, paths.secretsEnc, r.etag);
           const exported = delegate.exportSecrets ? await delegate.exportSecrets() : null;
           if (exported && (await stableHash(exported, [])) === (await stableHash(remote, []))) {
-            await delegate.setSyncState(`pushed_secrets:${targetId}`, await stableHash(exported, []));
+            await delegate.setSyncState(`pushed_secrets:${cacheScope}`, await stableHash(exported, []));
           }
         } catch {
           // Undecryptable secrets (other key / corrupted): ignore, never block sync.
@@ -385,7 +455,7 @@ export class SimpleSyncEngine {
     }
 
     // ---- shards of other devices ----
-    const indexRead = await this.readTracked(adapter, targetId, paths.indexManifest, force);
+    const indexRead = await this.readTracked(adapter, cacheScope, paths.indexManifest, force);
     const index = parseJsonBytes<RemoteIndexManifest>(indexRead.data);
     if (index && Array.isArray(index.shards)) {
       const ownName = paths.shardPath('x', delegate.deviceId).split('/').pop() as string;
@@ -395,10 +465,10 @@ export class SimpleSyncEngine {
       for (const shardPath of index.shards) {
         if (shardPath.endsWith(`/${ownName}`)) continue;
         const remoteHash = index.shard_hashes?.[shardPath];
-        const stateKey = `shard_hash:${targetId}:${shardPath}`;
+        const stateKey = `shard_hash:${cacheScope}:${shardPath}`;
         if (!force && remoteHash && (await this.getState(stateKey)) === remoteHash) continue;
 
-        const r = await this.readTracked(adapter, targetId, shardPath, force);
+        const r = await this.readTracked(adapter, cacheScope, shardPath, force);
         if (r.unchanged || !r.data) continue;
         const scopeHint = shardPath.split('/').slice(-2, -1)[0];
         let shard;
@@ -410,10 +480,10 @@ export class SimpleSyncEngine {
         if (!shard) continue;
         const merged = await delegate.mergeScopeShard(shard);
         result.pulled_records += Number(merged) || 0;
-        await this.rememberEtag(targetId, shardPath, r.etag);
+        await this.rememberEtag(cacheScope, shardPath, r.etag);
         await delegate.setSyncState(stateKey, remoteHash ?? shard.content_hash);
       }
-      if (indexRead.etag) await this.rememberEtag(targetId, paths.indexManifest, indexRead.etag);
+      if (indexRead.etag) await this.rememberEtag(cacheScope, paths.indexManifest, indexRead.etag);
     }
 
     // ---- missing attachments ----
@@ -454,12 +524,18 @@ export class SimpleSyncEngine {
   // ============================================================
 
   private async push(s: TargetSession, options: SyncRunOptions): Promise<void> {
-    const { adapter, paths, target, result } = s;
+    const { adapter, paths, target, result, cacheScope } = s;
     const delegate = this.delegate;
     const force = Boolean(options.force);
-    const targetId = target.id;
     const now = this.nowFn();
     if (target.direction === 'pull_only') return;
+
+    // Pre-login push guard:
+    // - When `requireAuthForPush` is enabled, block ALL pushes while unauthenticated.
+    // - By default (`!allowUnauthenticatedPush`), NEVER overwrite cloud `auth_members` while unauthenticated!
+    const auth = await delegate.exportAuthSnapshot();
+    const isUnauthenticated = !delegate.getCurrentUsername();
+    if (this.requireAuthForPush && isUnauthenticated) return;
 
     // Re-read right before writing to minimise lost-update windows with other devices.
     const remoteManifest = await readJson<RemoteAppManifest>(adapter, paths.manifest);
@@ -472,14 +548,29 @@ export class SimpleSyncEngine {
     let metaDirty = !remoteManifest;
     const keys = delegate.getUnlockedKeys();
     const e2ee = target.privacy_mode === 'full_e2ee';
+    let uploadOps = 0;
+    const maybeThrottle = async () => {
+      if (uploadOps > 0 && this.uploadThrottleMs > 0) {
+        await new Promise((r) => setTimeout(r, this.uploadThrottleMs));
+      }
+      uploadOps++;
+    };
 
-    // ---- auth ----
-    const auth = await delegate.exportAuthSnapshot();
-    if (auth && Array.isArray(auth.members)) {
-      const h = await stableHash(auth);
-      if (force || (await this.getState(`pushed_auth:${targetId}`)) !== h) {
+    // ---- auth (self-healing: always push when authenticated AND remote is missing or remote canonical hash differs!) ----
+    const canPushAuth = this.allowUnauthenticatedPush || !isUnauthenticated;
+    if (canPushAuth && auth && Array.isArray(auth.members)) {
+      const localAuthCanon = await canonicalAuthSnapshotHash(auth);
+      const cachedAuth = await this.getState(`pushed_auth:${cacheScope}`);
+      const remoteDiffers =
+        !s.remoteAuthExists ||
+        (s.remoteAuthHash !== null && s.remoteAuthHash !== localAuthCanon) ||
+        (s.remoteAuthNotModified && cachedAuth !== localAuthCanon);
+      if (force || remoteDiffers || cachedAuth !== localAuthCanon) {
+        await maybeThrottle();
         await writeJson(adapter, paths.authMembers, { ...auth, schema: 'simple_sync_auth_v2' });
-        await delegate.setSyncState(`pushed_auth:${targetId}`, h);
+        await delegate.setSyncState(`pushed_auth:${cacheScope}`, localAuthCanon);
+        s.remoteAuthExists = true;
+        s.remoteAuthHash = localAuthCanon;
         result.pushed_records += 1;
         metaDirty = true;
       }
@@ -490,9 +581,10 @@ export class SimpleSyncEngine {
       const settings = await delegate.exportAppSettings();
       if (settings) {
         const h = await stableHash(settings);
-        if (force || (await this.getState(`pushed_settings:${targetId}`)) !== h) {
+        if (force || (await this.getState(`pushed_settings:${cacheScope}`)) !== h) {
+          await maybeThrottle();
           await writeJson(adapter, paths.appSettings, settings);
-          await delegate.setSyncState(`pushed_settings:${targetId}`, h);
+          await delegate.setSyncState(`pushed_settings:${cacheScope}`, h);
           result.pushed_records += 1;
           metaDirty = true;
         }
@@ -504,10 +596,11 @@ export class SimpleSyncEngine {
       const secrets = await delegate.exportSecrets();
       if (secrets) {
         const h = await stableHash(secrets, []);
-        if (force || (await this.getState(`pushed_secrets:${targetId}`)) !== h) {
+        if (force || (await this.getState(`pushed_secrets:${cacheScope}`)) !== h) {
+          await maybeThrottle();
           const env = await encryptJsonWithKey(secrets, base64ToBytes(keys.umkB64));
           await writeJson(adapter, paths.secretsEnc, env);
-          await delegate.setSyncState(`pushed_secrets:${targetId}`, h);
+          await delegate.setSyncState(`pushed_secrets:${cacheScope}`, h);
           result.pushed_records += 1;
           metaDirty = true;
         }
@@ -515,11 +608,13 @@ export class SimpleSyncEngine {
     }
 
     // ---- business shards: only changed content_hash ----
+    const activeOwnShardPaths = new Set<string>();
     for (const desc of await delegate.listSyncScopes()) {
       const shard = await delegate.exportScopeShard(desc.scopeId);
       if (!shard) continue;
       const shardPath = paths.shardPath(shard.scope_id, shard.device_id);
-      const stateKey = `pushed_hash:${targetId}:${desc.scopeId}`;
+      activeOwnShardPaths.add(shardPath);
+      const stateKey = `pushed_hash:${cacheScope}:${desc.scopeId}`;
       const unchanged =
         !force &&
         (await this.getState(stateKey)) === shard.content_hash &&
@@ -533,6 +628,7 @@ export class SimpleSyncEngine {
           throw new SyncError({ code: 'AUTH_FAILED', message: `[${target.name}] 全端到端加密模式需要先登录解锁密钥`, targetName: target.name });
         }
       }
+      await maybeThrottle();
       await writeBytes(adapter, shardPath, await encodeShardFile(shard, key), 'application/json');
       if (!index.shards.includes(shardPath)) index.shards.push(shardPath);
       index.shard_hashes[shardPath] = shard.content_hash;
@@ -540,6 +636,23 @@ export class SimpleSyncEngine {
       indexDirty = true;
       metaDirty = true;
       result.pushed_records += 1;
+    }
+
+    // ---- GC obsolete own-device shards when scopes were deleted/archived locally ----
+    if (this.gcSupersededShards) {
+      const ownSuffix = `/${paths.shardPath('x', delegate.deviceId).split('/').pop() as string}`;
+      const obsolete = index.shards.filter((p) => p.endsWith(ownSuffix) && !activeOwnShardPaths.has(p));
+      for (const stalePath of obsolete) {
+        try {
+          await adapter.deleteFile(stalePath);
+        } catch {
+          // non-fatal GC cleanup
+        }
+        index.shards = index.shards.filter((p) => p !== stalePath);
+        delete index.shard_hashes[stalePath];
+        indexDirty = true;
+        metaDirty = true;
+      }
     }
 
     // ---- attachments: MOVE on path change, upload when new/changed ----
@@ -572,6 +685,7 @@ export class SimpleSyncEngine {
             }
             data = await encryptChunkedBinary(local, keys.umkB64);
           }
+          await maybeThrottle();
           await writeBytes(adapter, newPath, data, 'application/octet-stream');
           result.uploaded_files++;
         }
@@ -592,7 +706,7 @@ export class SimpleSyncEngine {
     // ---- daily compressed snapshot ----
     if (target.sync_snapshots && delegate.createCompressedSnapshot) {
       const day = isoNow(now).slice(0, 10);
-      const stateKey = `snapshot_day:${targetId}`;
+      const stateKey = `snapshot_day:${cacheScope}`;
       if (force || (await this.getState(stateKey)) !== day) {
         const snap = await delegate.createCompressedSnapshot();
         if (snap) {

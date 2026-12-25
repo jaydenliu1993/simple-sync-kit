@@ -73,24 +73,44 @@ export function useSyncTargets(options: UseSyncTargetsOptions = {}): UseSyncTarg
     ...DEFAULT_SYNC_POLICY,
     ...(options.defaultPolicy ?? {}),
   }));
+  // Synchronous optimistic mirror for controlled mode so async host persistence (Electron IPC / IndexedDB)
+  // NEVER stalls controlled inputs or jumps cursor position on keystrokes.
+  const [optimisticTargets, setOptimisticTargets] = useState<{ baseRef: SyncTargetConfig[] | undefined; value: SyncTargetConfig[] } | null>(null);
+  const [optimisticPolicy, setOptimisticPolicy] = useState<{ baseRef: SyncPolicyConfig | undefined; value: SyncPolicyConfig } | null>(null);
   const [testingTargetId, setTestingTargetId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, StorageTestResult>>({});
 
-  const targets = targetsControlled ? (options.targets as SyncTargetConfig[]) : innerTargets;
-  const policy = policyControlled ? (options.policy as SyncPolicyConfig) : innerPolicy;
+  const targets = targetsControlled
+    ? optimisticTargets && optimisticTargets.baseRef === options.targets
+      ? optimisticTargets.value
+      : (options.targets as SyncTargetConfig[])
+    : innerTargets;
+  const policy = policyControlled
+    ? optimisticPolicy && optimisticPolicy.baseRef === options.policy
+      ? optimisticPolicy.value
+      : (options.policy as SyncPolicyConfig)
+    : innerPolicy;
 
   // Always-latest mirrors so several mutations in the same tick compose correctly.
   const targetsRef = useRef(targets);
   const policyRef = useRef(policy);
+  const controlledTargetsPropRef = useRef(options.targets);
+  const controlledPolicyPropRef = useRef(options.policy);
   targetsRef.current = targets;
   policyRef.current = policy;
+  controlledTargetsPropRef.current = options.targets;
+  controlledPolicyPropRef.current = options.policy;
   const latest = useRef({ onChange, adapterFactory, fetchFn, appId });
   latest.current = { onChange, adapterFactory, fetchFn, appId };
 
   const commitTargets = useCallback(
     (next: SyncTargetConfig[]) => {
       targetsRef.current = next;
-      if (!targetsControlled) setInnerTargets(next);
+      if (targetsControlled) {
+        setOptimisticTargets({ baseRef: controlledTargetsPropRef.current, value: next });
+      } else {
+        setInnerTargets(next);
+      }
       latest.current.onChange?.({ targets: next, policy: policyRef.current });
     },
     [targetsControlled],
@@ -99,7 +119,11 @@ export function useSyncTargets(options: UseSyncTargetsOptions = {}): UseSyncTarg
   const commitPolicy = useCallback(
     (next: SyncPolicyConfig) => {
       policyRef.current = next;
-      if (!policyControlled) setInnerPolicy(next);
+      if (policyControlled) {
+        setOptimisticPolicy({ baseRef: controlledPolicyPropRef.current, value: next });
+      } else {
+        setInnerPolicy(next);
+      }
       latest.current.onChange?.({ targets: targetsRef.current, policy: next });
     },
     [policyControlled],

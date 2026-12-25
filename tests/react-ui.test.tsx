@@ -765,4 +765,90 @@ describe('SyncStatusButton', () => {
     expect(screen.getByTestId('custom-icon')).not.toBeNull();
     expect(btn.getAttribute('aria-label')).toBe('同步');
   });
+
+  it('preserves focus and mid-string cursor position under async controlled onChange and supports explicit draft save mode', async () => {
+    const initialUrl = 'https://dav.jianguoyun.com/dav/SimpleWell';
+    const onSaveSpy = vi.fn();
+
+    function AsyncControlledHost() {
+      const [targets, setTargets] = React.useState<SyncTargetConfig[]>([
+        webdavTarget('t1', { name: '坚果云', webdav_url: initialUrl }),
+      ]);
+      return (
+        <SyncSettingsPanel
+          platform="desktop"
+          targets={targets}
+          onChange={(snap) => {
+            onSaveSpy(snap.targets[0]?.webdav_url);
+            // Simulate async Electron IPC / IndexedDB persistence delay (15ms)
+            setTimeout(() => {
+              setTargets(snap.targets);
+            }, 15);
+          }}
+        />
+      );
+    }
+
+    const { unmount } = render(<AsyncControlledHost />);
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    const urlInput = screen.getByLabelText('WebDAV 地址') as HTMLInputElement;
+    urlInput.focus();
+    expect(document.activeElement).toBe(urlInput);
+
+    // Edit in the middle of the URL (inserting "DAV/" right after "/dav/")
+    const midPos = 'https://dav.jianguoyun.com/dav/'.length;
+    const editedUrl = 'https://dav.jianguoyun.com/dav/DAV/SimpleWell';
+    urlInput.setSelectionRange(midPos, midPos);
+    fireEvent.change(urlInput, { target: { value: editedUrl } });
+    urlInput.setSelectionRange(midPos + 4, midPos + 4);
+
+    // Even after the async onChange resolves and re-renders controlled props, focus & caret stay intact!
+    await new Promise((r) => setTimeout(r, 40));
+    expect(document.activeElement).toBe(urlInput);
+    expect(urlInput.value).toBe(editedUrl);
+    expect(urlInput.selectionStart).toBe(midPos + 4);
+    expect(onSaveSpy).toHaveBeenCalledWith(editedUrl);
+    unmount();
+
+    // Explicit draft mode: typing does NOT fire onChange until clicking 保存更改, and 取消 reverts cleanly
+    const draftOnChange = vi.fn();
+    const onSyncTarget = vi.fn();
+    const onFullVerify = vi.fn();
+    render(
+      <SyncSettingsPanel
+        platform="desktop"
+        editSaveMode="draft"
+        defaultTargets={[webdavTarget('t2', { name: '坚果云草稿', webdav_url: initialUrl })]}
+        onChange={draftOnChange}
+        onSyncTarget={onSyncTarget}
+        onFullVerify={onFullVerify}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '全量校验' }));
+    expect(onFullVerify).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '立即同步' }));
+    expect(onSyncTarget).toHaveBeenCalledWith('t2');
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    const draftUrlInput = screen.getByLabelText('WebDAV 地址') as HTMLInputElement;
+    fireEvent.change(draftUrlInput, { target: { value: '  https://dav.jianguoyun.com/dav/NewDir  ' } });
+    // Nothing persisted yet!
+    expect(draftOnChange).not.toHaveBeenCalled();
+
+    // Cancel discards draft
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(draftOnChange).not.toHaveBeenCalled();
+
+    // Re-open, edit, and click 保存更改 -> trims and commits once
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    fireEvent.change(screen.getByLabelText('WebDAV 地址'), {
+      target: { value: '  https://dav.jianguoyun.com/dav/DAV/SimpleWell  ' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存更改' }));
+    expect(draftOnChange).toHaveBeenCalledTimes(1);
+    expect(draftOnChange.mock.calls[0][0].targets[0].webdav_url).toBe(
+      'https://dav.jianguoyun.com/dav/DAV/SimpleWell',
+    );
+  });
 });

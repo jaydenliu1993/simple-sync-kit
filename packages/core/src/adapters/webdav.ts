@@ -23,6 +23,63 @@ export function normalizeWebDavBaseUrl(url: string): string {
   return String(url || '').trim().replace(/\/+$/, '');
 }
 
+export interface BrowserWebDavProxyOptions {
+  /** Override detection of whether we are running inside a pure HTTPS browser/PWA (not Electron/Capacitor). */
+  isPureBrowserPwa?: boolean;
+  /** Override current browser origin (e.g. `https://app.example.com`). */
+  origin?: string;
+  /** Upstream WebDAV hostnames proxied via same-origin `/dav/*` Worker (default: `['dav.jianguoyun.com']`). */
+  proxiedHosts?: readonly string[];
+}
+
+function detectPureBrowserPwa(): { active: boolean; origin: string } {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return { active: false, origin: '' };
+  }
+  if (/Electron/i.test(navigator.userAgent)) return { active: false, origin: '' };
+  if ((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()) {
+    return { active: false, origin: '' };
+  }
+  if (window.location?.protocol !== 'https:') return { active: false, origin: '' };
+  return { active: true, origin: window.location.origin };
+}
+
+/**
+ * In pure browser / iOS Safari HTTPS PWA, transparently route Nutstore WebDAV
+ * (`https://dav.jianguoyun.com/dav/*`) through the same-origin Cloudflare Worker `/dav/*` proxy
+ * so scanning desktop QR configs works with zero manual edits and zero CORS errors.
+ */
+export function resolveBrowserWebDavUrl(rawUrl: string, options: BrowserWebDavProxyOptions = {}): string {
+  const trimmed = normalizeWebDavBaseUrl(rawUrl);
+  if (!trimmed) return trimmed;
+  const detected = detectPureBrowserPwa();
+  const active = options.isPureBrowserPwa ?? detected.active;
+  const origin = (options.origin ?? detected.origin).replace(/\/+$/, '');
+  if (!active || !origin) return trimmed;
+
+  const hosts = (options.proxiedHosts ?? ['dav.jianguoyun.com']).map((h) => h.toLowerCase());
+  try {
+    const u = new URL(trimmed);
+    if (hosts.includes(u.hostname.toLowerCase()) && u.pathname.startsWith('/dav/')) {
+      const encodedPath = u.pathname
+        .split('/')
+        .map((seg) => {
+          if (!seg) return '';
+          try {
+            return encodeURIComponent(decodeURIComponent(seg));
+          } catch {
+            return encodeURIComponent(seg);
+          }
+        })
+        .join('/');
+      return `${origin}${encodedPath}`.replace(/\/+$/, '');
+    }
+  } catch {
+    // leave malformed URL untouched
+  }
+  return trimmed;
+}
+
 /** Safely normalize and percent-encode each segment of a relative sync path. */
 export function encodeUrlPathSegments(path: string): string {
   const clean = normalizeRelPath(path);
@@ -55,10 +112,15 @@ export class WebDavAdapter implements ISyncStorageAdapter {
     target: SyncTargetConfig,
     private readonly fetchFn: FetchLike,
     private readonly retry: RateLimitRetryOptions = {},
+    proxyOptions?: BrowserWebDavProxyOptions | false,
   ) {
     this.targetId = target.id;
     this.name = target.name;
-    this.baseUrl = normalizeWebDavBaseUrl(target.webdav_url || '');
+    const rawUrl = target.webdav_url || '';
+    this.baseUrl =
+      proxyOptions === false
+        ? normalizeWebDavBaseUrl(rawUrl)
+        : resolveBrowserWebDavUrl(rawUrl, proxyOptions ?? {});
     const user = (target.webdav_user || '').trim();
     const pass = (target.webdav_pass || '').trim();
     if (user || pass) {
@@ -106,8 +168,16 @@ export class WebDavAdapter implements ISyncStorageAdapter {
   async testConnection(): Promise<StorageTestResult> {
     const start = Date.now();
     const probe = `.simple-sync-probe-${Date.now().toString(36)}.tmp`;
+    let autoCreatedDir = false;
     try {
-      const put = await this.req(probe, 'PUT', { 'Content-Type': 'text/plain' }, new TextEncoder().encode('ok'));
+      let put = await this.req(probe, 'PUT', { 'Content-Type': 'text/plain' }, new TextEncoder().encode('ok'));
+      if (put.status === 404 || put.status === 409) {
+        const mk = await this.req('', 'MKCOL', {}, undefined, true);
+        if (mk.ok || mk.status === 201 || mk.status === 405) {
+          autoCreatedDir = true;
+          put = await this.req(probe, 'PUT', { 'Content-Type': 'text/plain' }, new TextEncoder().encode('ok'));
+        }
+      }
       if (!put.ok) {
         throw await formatHttpStorageError(put, '写入测试', this.name);
       }
@@ -118,7 +188,9 @@ export class WebDavAdapter implements ISyncStorageAdapter {
       return {
         ok: true,
         latency_ms: Math.max(0, Date.now() - start),
-        message: '连接成功，WebDAV 读写权限正常',
+        message: autoCreatedDir
+          ? '连接成功，已自动创建同步子目录并验证读写权限正常'
+          : '连接成功，WebDAV 读写权限正常',
       };
     } catch (e) {
       const err = e instanceof SyncError ? e : toNetworkError(e, '连接测试', this.name);
@@ -192,7 +264,14 @@ export class WebDavAdapter implements ISyncStorageAdapter {
     if (idx > 0) {
       await this.ensureDir(clean.slice(0, idx));
     }
-    const resp = await this.req(clean, 'PUT', { 'Content-Type': contentType }, data as BodyInit);
+    let resp = await this.req(clean, 'PUT', { 'Content-Type': contentType }, data as BodyInit);
+    if (resp.status === 404 || resp.status === 409) {
+      const mk = await this.req('', 'MKCOL', {}, undefined, true);
+      if (mk.ok || mk.status === 201 || mk.status === 405) {
+        if (idx > 0) await this.ensureDir(clean.slice(0, idx));
+        resp = await this.req(clean, 'PUT', { 'Content-Type': contentType }, data as BodyInit);
+      }
+    }
     if (!resp.ok) {
       throw await formatHttpStorageError(resp, '写入文件', this.name);
     }

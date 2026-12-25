@@ -116,10 +116,45 @@ export async function hashPassword(
   return `pbkdf2_sha256$${iterations}$${salt}$${bytesToBase64(key)}`;
 }
 
+/** Legacy jianzhang weak mobile hash (read-only verification so old accounts can log in and auto-upgrade). */
+export function legacyJianzhangMobileHash(password: string): string {
+  const input = `jz_salt_v1:${password}`;
+  let h1 = 0xdeadbeef ^ input.length;
+  let h2 = 0x41c6ce57 ^ input.length;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `msha:${hex1}${hex2}${(input.length >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export function isLegacyPasswordHash(storedHash: string): boolean {
+  const s = String(storedHash || '');
+  return !s.startsWith('pbkdf2_sha256$') && !s.startsWith('pbkdf2$');
+}
+
+/**
+ * Constant-time password verification transparently supporting:
+ * - Standard simple-sync-kit / jiankang format: `pbkdf2_sha256$<iter>$<saltB64>$<hashB64>`
+ * - Legacy jianzhang unified format: `pbkdf2$<iter>$<saltB64>$<hashB64>`
+ * - Legacy jianzhang mobile weak hash: `msha:<hex>` (caller should re-hash on successful login)
+ */
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   try {
-    const parts = (storedHash || '').split('$');
-    if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') return false;
+    const raw = String(storedHash || '');
+    if (!raw) return false;
+    if (raw.startsWith('msha:')) {
+      const expected = enc.encode(raw);
+      const actual = enc.encode(legacyJianzhangMobileHash(password));
+      return constantTimeEqual(actual, expected);
+    }
+    const parts = raw.split('$');
+    if (parts.length !== 4 || (parts[0] !== 'pbkdf2_sha256' && parts[0] !== 'pbkdf2')) return false;
     const iterations = Number.parseInt(parts[1], 10);
     if (!Number.isFinite(iterations) || iterations <= 0) return false;
     const key = await deriveKeyBytesFromPassword(password, parts[2], iterations);
@@ -127,6 +162,43 @@ export async function verifyPassword(password: string, storedHash: string): Prom
   } catch {
     return false;
   }
+}
+
+/**
+ * Canonical deterministic hash of an AuthSnapshot (sorted by lowercase username/member_uuid,
+ * excluding device-local volatile fields such as `id`, `is_default`, `created_at`, top-level `updated_at`).
+ * Enables reliable remote-vs-local self-healing comparison without churn across devices.
+ */
+export async function canonicalAuthSnapshotHash(snapshot: {
+  members?: Array<Record<string, unknown>>;
+  deleted_members?: Array<Record<string, unknown>>;
+}): Promise<string> {
+  const members = (snapshot?.members || [])
+    .filter((x) => x && (x.username || x.member_uuid))
+    .map((x) => [
+      String(x.username || '').trim().toLowerCase(),
+      String(x.member_uuid || '').trim(),
+      String(x.display_name ?? x.name ?? ''),
+      String(x.password_hash || ''),
+      String(x.kdf_salt || ''),
+      String(x.wrapped_umk || ''),
+      String(x.public_key || ''),
+      String(x.wrapped_private_key || ''),
+      String(x.auth_updated_at ?? x.updated_at ?? ''),
+      String(x.avatar_color || ''),
+    ])
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+
+  const deleted = (snapshot?.deleted_members || [])
+    .filter((x) => x && (x.username || x.entity_uuid || x.member_uuid))
+    .map((x) => [
+      String(x.username || '').trim().toLowerCase(),
+      String(x.entity_uuid ?? x.member_uuid ?? '').trim(),
+      String(x.deleted_at || ''),
+    ])
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+
+  return sha256Hex(JSON.stringify({ m: members, d: deleted }));
 }
 
 // ============================================================
