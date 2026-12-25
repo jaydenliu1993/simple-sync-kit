@@ -1,0 +1,471 @@
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  getSyncPresetGroupLabel,
+  getSyncProviderLabel,
+  getSyncTargetTypeLabel,
+  isLocalDirSupportedOnPlatform,
+  type SyncDirection,
+  type SyncPolicyConfig,
+  type SyncTargetConfig,
+  type SyncTargetPreset,
+} from '@simple-sync-kit/core';
+import { useSyncTargets, type UseSyncTargetsOptions, type UseSyncTargetsResult } from '@simple-sync-kit/react-headless';
+import { cx, injectSimpleSyncStyles } from './styles';
+
+export interface SyncSettingsFeatures {
+  /** Per-target attachment sync toggle (default true). */
+  attachments?: boolean;
+  /** Per-target privacy mode selector (default true). */
+  privacyMode?: boolean;
+  /** Allow `local_dir` targets on desktop (default true; always hidden on mobile). */
+  localDir?: boolean;
+  /** Auto-sync policy section (default true). */
+  policy?: boolean;
+}
+
+export interface SyncSettingsSlots {
+  headerExtra?: ReactNode;
+  targetFooter?: (target: SyncTargetConfig) => ReactNode;
+  emptyState?: ReactNode;
+}
+
+export interface SyncSettingsClassNames {
+  root?: string;
+  header?: string;
+  card?: string;
+  section?: string;
+  button?: string;
+}
+
+export interface SyncSettingsPanelProps extends UseSyncTargetsOptions {
+  features?: SyncSettingsFeatures;
+  slots?: SyncSettingsSlots;
+  classNames?: SyncSettingsClassNames;
+  /** Ids of targets where a migrated legacy directory can be cleaned up. The banner only shows when non-empty. */
+  legacyTargetIds?: string[];
+  /** Called after a legacy cleanup run finishes. */
+  onLegacyCleaned?: (targetId: string, deleted: string[]) => void;
+  /** Optional entry to the pairing dialog; rendered in the header only when provided. */
+  onOpenPairing?: () => void;
+  title?: string;
+  disableAutoStyles?: boolean;
+}
+
+const DIRECTION_LABEL: Record<SyncDirection, string> = {
+  bidirectional: '双向同步',
+  push_only: '仅上传',
+  pull_only: '仅下载',
+};
+
+function groupRank(p: SyncTargetPreset): number {
+  if (p.category === 'webdav') return p.region === 'domestic' ? 0 : p.region === 'international' ? 1 : 2;
+  if (p.category === 's3') return 3;
+  if (p.category === 'local_dir') return 5;
+  return 4;
+}
+
+export function groupPresets(presets: readonly SyncTargetPreset[]): Array<{ label: string; items: SyncTargetPreset[] }> {
+  const map = new Map<string, { rank: number; label: string; items: SyncTargetPreset[] }>();
+  for (const p of presets) {
+    const label = getSyncPresetGroupLabel(p);
+    const g = map.get(label) ?? { rank: groupRank(p), label, items: [] };
+    g.items.push(p);
+    map.set(label, g);
+  }
+  return [...map.values()].sort((a, b) => a.rank - b.rank).map(({ label, items }) => ({ label, items }));
+}
+
+function statusBadge(t: SyncTargetConfig): { tone: string; text: string } {
+  if (t.last_status === 'ok') return { tone: 'success', text: '同步正常' };
+  if (t.last_status === 'cooldown') return { tone: 'warning', text: '限流冷却' };
+  if (t.last_status === 'error') return { tone: 'danger', text: '同步失败' };
+  return { tone: 'neutral', text: '尚未同步' };
+}
+
+function formatTime(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+}
+
+interface SwitchProps {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+  description?: string;
+  disabled?: boolean;
+}
+
+function Switch({ checked, onChange, label, description, disabled }: SwitchProps) {
+  return (
+    <div className="ssk-switch-row">
+      <span className="ssk-switch-label">
+        <span>{label}</span>
+        {description ? <span className="ssk-hint">{description}</span> : null}
+      </span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        disabled={disabled}
+        className="ssk-switch"
+        onClick={() => onChange(!checked)}
+      />
+    </div>
+  );
+}
+
+function Field(props: { label: string; value: string | undefined; onChange: (v: string) => void; type?: string; placeholder?: string }) {
+  return (
+    <label className="ssk-field">
+      {props.label}
+      <input
+        className="ssk-input"
+        type={props.type ?? 'text'}
+        value={props.value ?? ''}
+        placeholder={props.placeholder}
+        autoComplete="off"
+        spellCheck={false}
+        onChange={(e) => props.onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+function TargetFields({ target, onPatch }: { target: SyncTargetConfig; onPatch: (p: Partial<SyncTargetConfig>) => void }) {
+  switch (target.type) {
+    case 'webdav':
+      return (
+        <div className="ssk-fields">
+          <Field label="WebDAV 地址" value={target.webdav_url} onChange={(v) => onPatch({ webdav_url: v })} />
+          <Field label="用户名" value={target.webdav_user} onChange={(v) => onPatch({ webdav_user: v })} />
+          <Field label="密码 / 应用专用密码" type="password" value={target.webdav_pass} onChange={(v) => onPatch({ webdav_pass: v })} />
+        </div>
+      );
+    case 's3':
+      return (
+        <div className="ssk-fields">
+          <Field label="Endpoint" value={target.s3_endpoint} onChange={(v) => onPatch({ s3_endpoint: v })} />
+          <Field label="Region" value={target.s3_region} onChange={(v) => onPatch({ s3_region: v })} />
+          <Field label="Bucket" value={target.s3_bucket} onChange={(v) => onPatch({ s3_bucket: v })} />
+          <Field label="路径前缀" value={target.s3_prefix} onChange={(v) => onPatch({ s3_prefix: v })} />
+          <Field label="Access Key" value={target.s3_access_key} onChange={(v) => onPatch({ s3_access_key: v })} />
+          <Field label="Secret Key" type="password" value={target.s3_secret_key} onChange={(v) => onPatch({ s3_secret_key: v })} />
+        </div>
+      );
+    case 'local_dir':
+      return (
+        <div className="ssk-fields">
+          <Field label="本地目录" value={target.local_dir} onChange={(v) => onPatch({ local_dir: v })} />
+        </div>
+      );
+    default:
+      return (
+        <div className="ssk-fields">
+          <Field label="服务器地址" value={target.server_url} onChange={(v) => onPatch({ server_url: v })} />
+          <Field label="用户名" value={target.server_username} onChange={(v) => onPatch({ server_username: v })} />
+          <Field label="Token" type="password" value={target.server_token} onChange={(v) => onPatch({ server_token: v })} />
+        </div>
+      );
+  }
+}
+
+interface TargetCardProps {
+  target: SyncTargetConfig;
+  hook: UseSyncTargetsResult;
+  features: Required<SyncSettingsFeatures>;
+  classNames?: SyncSettingsClassNames;
+  footer?: ReactNode;
+}
+
+function TargetCard({ target, hook, features, classNames, footer }: TargetCardProps) {
+  const [open, setOpen] = useState(false);
+  const result = hook.testResults[target.id];
+  const testing = hook.testingTargetId === target.id;
+  const badge = statusBadge(target);
+  const last = formatTime(target.last_synced_at);
+  const showAttachments = features.attachments;
+  const showPrivacy = features.privacyMode;
+
+  return (
+    <li className={cx('ssk-card', classNames?.card)} data-target-id={target.id}>
+      <div className="ssk-card-head">
+        <div style={{ minWidth: 0 }}>
+          <p className="ssk-card-name">{target.name}</p>
+          <div className="ssk-meta">
+            <span className="ssk-badge">{getSyncTargetTypeLabel(target.type)}</span>
+            {target.provider && target.provider !== 'custom' ? <span className="ssk-badge">{getSyncProviderLabel(target.provider)}</span> : null}
+            <span className="ssk-badge">{DIRECTION_LABEL[target.direction]}</span>
+            <span className="ssk-badge" data-tone={badge.tone}>{badge.text}</span>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={target.enabled}
+          aria-label={`启用 ${target.name}`}
+          className="ssk-switch"
+          onClick={() => hook.toggleTarget(target.id, !target.enabled)}
+        />
+      </div>
+
+      {result ? (
+        <p className={result.ok ? 'ssk-hint' : 'ssk-error'} role="status">
+          {result.ok ? `连接成功 · ${result.latency_ms} ms` : `连接失败：${result.message}`}
+        </p>
+      ) : null}
+      {last || target.last_message ? (
+        <p className="ssk-hint">
+          {last ? `上次同步：${last}` : ''}
+          {last && target.last_message ? ' · ' : ''}
+          {target.last_message ?? ''}
+        </p>
+      ) : null}
+
+      <div className="ssk-actions">
+        <button type="button" className={cx('ssk-btn', classNames?.button)} disabled={testing} onClick={() => void hook.testTargetConnection(target)}>
+          {testing ? '测试中…' : '测试连接'}
+        </button>
+        <button type="button" className={cx('ssk-btn', classNames?.button)} data-variant="ghost" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+          {open ? '收起' : '编辑'}
+        </button>
+        <button type="button" className={cx('ssk-btn', classNames?.button)} data-variant="danger" onClick={() => hook.removeTarget(target.id)}>
+          删除
+        </button>
+      </div>
+
+      {open ? (
+        <div className="ssk-fields" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="ssk-fields">
+            <Field label="名称" value={target.name} onChange={(v) => hook.updateTarget(target.id, { name: v })} />
+            <label className="ssk-field">
+              同步方向
+              <select
+                className="ssk-select"
+                value={target.direction}
+                onChange={(e) => hook.updateTarget(target.id, { direction: e.target.value as SyncDirection })}
+              >
+                {(Object.keys(DIRECTION_LABEL) as SyncDirection[]).map((d) => (
+                  <option key={d} value={d}>{DIRECTION_LABEL[d]}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <TargetFields target={target} onPatch={(p) => hook.updateTarget(target.id, p)} />
+          {showAttachments ? (
+            <Switch
+              label="同步附件"
+              description="图片与文件将一并同步，占用更多空间"
+              checked={target.sync_attachments}
+              onChange={(v) => hook.updateTarget(target.id, { sync_attachments: v })}
+            />
+          ) : null}
+          {showPrivacy ? (
+            <Switch
+              label="完全端到端加密"
+              description="关闭时仅加密认证信息，数据保持可读以便在网盘中查看"
+              checked={target.privacy_mode === 'full_e2ee'}
+              onChange={(v) => hook.updateTarget(target.id, { privacy_mode: v ? 'full_e2ee' : 'plain_vault_enc_auth' })}
+            />
+          ) : null}
+          <Switch
+            label="包含在“全部同步”中"
+            checked={target.include_in_sync_all}
+            onChange={(v) => hook.updateTarget(target.id, { include_in_sync_all: v })}
+          />
+        </div>
+      ) : null}
+      {footer}
+    </li>
+  );
+}
+
+function PresetDialog(props: {
+  presets: SyncTargetPreset[];
+  onPick: (key: string) => void;
+  onClose: () => void;
+}) {
+  const groups = useMemo(() => groupPresets(props.presets), [props.presets]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') props.onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [props.onClose]);
+
+  return (
+    <div className="ssk-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) props.onClose(); }}>
+      <div className="ssk-dialog ssk-root" role="dialog" aria-modal="true" aria-labelledby="ssk-preset-title">
+        <div className="ssk-row">
+          <h3 className="ssk-title" id="ssk-preset-title">选择同步服务</h3>
+          <button type="button" className="ssk-btn" data-variant="ghost" aria-label="关闭" onClick={props.onClose}>✕</button>
+        </div>
+        {groups.map((g) => (
+          <section key={g.label} aria-label={g.label}>
+            <h4 className="ssk-group-title">{g.label}</h4>
+            <div className="ssk-preset-grid">
+              {g.items.map((p) => (
+                <button key={p.key} type="button" className="ssk-preset" title={p.hint} onClick={() => props.onPick(p.key)}>
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </section>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function SyncSettingsPanel(props: SyncSettingsPanelProps) {
+  const { features: featureProps, slots, classNames, legacyTargetIds, onLegacyCleaned, onOpenPairing, title = '数据同步', disableAutoStyles, ...hookOptions } = props;
+  const features: Required<SyncSettingsFeatures> = {
+    attachments: featureProps?.attachments ?? true,
+    privacyMode: featureProps?.privacyMode ?? true,
+    localDir: featureProps?.localDir ?? true,
+    policy: featureProps?.policy ?? true,
+  };
+  const hook = useSyncTargets(hookOptions);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
+
+  useEffect(() => {
+    if (!disableAutoStyles) injectSimpleSyncStyles();
+  }, [disableAutoStyles]);
+
+  const platform = hookOptions.platform ?? 'desktop';
+  const localAllowed = features.localDir && isLocalDirSupportedOnPlatform(platform);
+  const presets = useMemo(
+    () => (localAllowed ? hook.presets : hook.presets.filter((p) => p.type !== 'local_dir')),
+    [hook.presets, localAllowed],
+  );
+  const visibleTargets = useMemo(
+    () => (localAllowed ? hook.targets : hook.targets.filter((t) => t.type !== 'local_dir')),
+    [hook.targets, localAllowed],
+  );
+  const legacyTargets = useMemo(
+    () => visibleTargets.filter((t) => legacyTargetIds?.includes(t.id)),
+    [visibleTargets, legacyTargetIds],
+  );
+
+  const policy = hook.policy;
+  const setPolicy = (patch: Partial<SyncPolicyConfig>) => hook.updatePolicy(patch);
+
+  const runCleanup = async () => {
+    setCleaning(true);
+    try {
+      for (const t of legacyTargets) {
+        const r = await hook.cleanupLegacyLayout(t);
+        if (r.cleaned) onLegacyCleaned?.(t.id, r.deleted);
+      }
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  return (
+    <div className={cx('ssk-root', classNames?.root)}>
+      <div className={cx('ssk-header', classNames?.header)}>
+        <div>
+          <h2 className="ssk-title">{title}</h2>
+          <p className="ssk-subtitle">数据先在本地保存，再同步到你自己的网盘或服务器。</p>
+        </div>
+        <div className="ssk-actions">
+          {slots?.headerExtra}
+          {onOpenPairing ? (
+            <button type="button" className={cx('ssk-btn', classNames?.button)} onClick={onOpenPairing}>设备配对</button>
+          ) : null}
+          <button type="button" className={cx('ssk-btn', classNames?.button)} data-variant="primary" onClick={() => setPickerOpen(true)}>
+            添加同步目标
+          </button>
+        </div>
+      </div>
+
+      {legacyTargets.length > 0 ? (
+        <div className="ssk-banner" role="status">
+          <span>检测到已迁移的旧版同步目录，可安全清理以释放空间。</span>
+          <button type="button" className={cx('ssk-btn', classNames?.button)} disabled={cleaning} onClick={() => void runCleanup()}>
+            {cleaning ? '清理中…' : '清理旧目录'}
+          </button>
+        </div>
+      ) : null}
+
+      {visibleTargets.length === 0 ? (
+        slots?.emptyState ?? <div className="ssk-empty">还没有同步目标。添加一个网盘或服务器即可开始。</div>
+      ) : (
+        <ul className="ssk-list" aria-label="同步目标">
+          {visibleTargets.map((t) => (
+            <TargetCard
+              key={t.id}
+              target={t}
+              hook={hook}
+              features={features}
+              classNames={classNames}
+              footer={slots?.targetFooter?.(t)}
+            />
+          ))}
+        </ul>
+      )}
+
+      {features.policy ? (
+        <section className={cx('ssk-section', classNames?.section)} aria-labelledby="ssk-policy-title">
+          <h3 className="ssk-section-title" id="ssk-policy-title">自动同步</h3>
+          <Switch label="启用自动同步" checked={policy.auto_sync_enabled} onChange={(v) => setPolicy({ auto_sync_enabled: v })} />
+          {policy.auto_sync_enabled ? (
+            <>
+              <Switch
+                label="变更后自动推送"
+                description={`停止编辑 ${policy.debounce_seconds} 秒后上传`}
+                checked={policy.push_on_change}
+                onChange={(v) => setPolicy({ push_on_change: v })}
+              />
+              {policy.push_on_change ? (
+                <label className="ssk-field">
+                  防抖延迟（秒）
+                  <input
+                    className="ssk-input"
+                    type="number"
+                    min={1}
+                    max={300}
+                    value={policy.debounce_seconds}
+                    onChange={(e) => setPolicy({ debounce_seconds: Math.max(1, Number(e.target.value) || 1) })}
+                  />
+                </label>
+              ) : null}
+              <Switch label="登录时拉取最新数据" checked={policy.pull_on_login} onChange={(v) => setPolicy({ pull_on_login: v })} />
+              <label className="ssk-field">
+                定时轮询间隔（秒，0 为关闭）
+                <input
+                  className="ssk-input"
+                  type="number"
+                  min={0}
+                  value={policy.poll_interval_seconds}
+                  onChange={(e) => setPolicy({ poll_interval_seconds: Math.max(0, Number(e.target.value) || 0) })}
+                />
+              </label>
+              <Switch
+                label="国内 WebDAV 直连"
+                description="绕过代理直接访问国内网盘，速度更快"
+                checked={policy.direct_china_webdav}
+                onChange={(v) => setPolicy({ direct_china_webdav: v })}
+              />
+            </>
+          ) : null}
+        </section>
+      ) : null}
+
+      {pickerOpen ? (
+        <PresetDialog
+          presets={presets}
+          onClose={() => setPickerOpen(false)}
+          onPick={(key) => {
+            hook.addTargetFromPreset(key);
+            setPickerOpen(false);
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
