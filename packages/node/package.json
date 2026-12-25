@@ -1,0 +1,19 @@
+{
+  "name": "@simple-sync-kit/node",
+  "version": "1.0.0",
+  "description": "Node.js & Electron extensions for simple-sync-kit: LocalDirAdapter, Direct-China WebDAV smartFetch bypassing VPN/proxy, and Gzip snapshot helpers",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "dependencies": {
+    "@simple-sync-kit/core": "^1.0.0"
+  },
+  "license": "MIT"
+}

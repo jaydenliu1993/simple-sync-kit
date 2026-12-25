@@ -1,0 +1,19 @@
+{
+  "name": "@simple-sync-kit/core",
+  "version": "1.0.0",
+  "description": "Platform-agnostic Local-First sync engine, storage adapters (WebDAV/S3/ServerAPI), 24+ presets, tiered E2EE crypto, universal QR pairing, auto-scheduler & automatic seamless layout migration",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "dependencies": {
+    "pako": "^2.1.0"
+  },
+  "license": "MIT"
+}

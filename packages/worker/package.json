@@ -1,0 +1,16 @@
+{
+  "name": "@simple-sync-kit/worker",
+  "version": "1.0.0",
+  "description": "Cloudflare Workers same-origin streaming /dav/* WebDAV proxy with WWW-Authenticate stripping, MOVE Destination rewrite, and SSRF protection",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "license": "MIT"
+}

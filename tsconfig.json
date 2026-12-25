@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/node" },
+    { "path": "./packages/worker" },
+    { "path": "./packages/react-headless" },
+    { "path": "./packages/react-ui" }
+  ]
+}
