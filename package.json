@@ -1,24 +1,87 @@
 {
-  "name": "simple-sync-kit-monorepo",
-  "version": "1.0.0",
-  "private": true,
+  "name": "simple-sync-kit",
+  "version": "1.0.1",
   "description": "Universal cross-platform Local-First sync SDK (WebDAV/S3/Server/LocalDir, tiered E2EE, automatic seamless layout migration, QR pairing, Cloudflare proxy & React headless/UI kits)",
   "type": "module",
+  "main": "./dist/core.cjs",
+  "module": "./dist/core.mjs",
+  "types": "./dist/core.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.mjs",
+      "require": "./dist/core.cjs"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.mjs",
+      "require": "./dist/core.cjs"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.mjs",
+      "require": "./dist/node.cjs"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.mjs",
+      "require": "./dist/worker.cjs"
+    },
+    "./react-headless": {
+      "types": "./dist/react-headless.d.ts",
+      "import": "./dist/react-headless.mjs",
+      "require": "./dist/react-headless.cjs"
+    },
+    "./react-ui": {
+      "types": "./dist/react-ui.d.ts",
+      "import": "./dist/react-ui.mjs",
+      "require": "./dist/react-ui.cjs"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "core": ["./dist/core.d.ts"],
+      "node": ["./dist/node.d.ts"],
+      "worker": ["./dist/worker.d.ts"],
+      "react-headless": ["./dist/react-headless.d.ts"],
+      "react-ui": ["./dist/react-ui.d.ts"]
+    }
+  },
+  "files": [
+    "dist",
+    "spec",
+    "README.md",
+    "LICENSE"
+  ],
   "workspaces": [
     "packages/*"
   ],
   "scripts": {
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
-    "build": "tsc -b",
-    "clean": "node -e \"const fs=require('fs'); for (const p of ['core','node','worker','react-headless','react-ui']) { fs.rmSync('packages/'+p+'/dist',{recursive:true,force:true}); fs.rmSync('packages/'+p+'/tsconfig.tsbuildinfo',{force:true}); }\"",
+    "build": "tsc -b && node scripts/build-dist.mjs",
+    "build:dist": "node scripts/build-dist.mjs",
+    "verify:dist": "node scripts/verify-dist.mjs",
+    "clean": "node -e \"const fs=require('fs'); fs.rmSync('dist',{recursive:true,force:true}); for (const p of ['core','node','worker','react-headless','react-ui']) { fs.rmSync('packages/'+p+'/dist',{recursive:true,force:true}); fs.rmSync('packages/'+p+'/tsconfig.tsbuildinfo',{force:true}); }\"",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify:all": "npm run build && npm test"
+    "verify:all": "npm run build && npm run verify:dist && npm test"
   },
   "dependencies": {
     "jsqr": "^1.4.0",
     "pako": "^2.1.0",
     "qrcode": "^1.5.4"
+  },
+  "peerDependencies": {
+    "lucide-react": ">=0.400.0",
+    "react": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "lucide-react": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@testing-library/react": "^16.0.1",
@@ -31,6 +94,7 @@
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "tsup": "^9.0.0",
     "typescript": "^5.6.3",
     "vitest": "^2.1.8"
   },
