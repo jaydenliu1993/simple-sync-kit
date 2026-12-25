@@ -1,0 +1,41 @@
+{
+  "version": "2.0.0",
+  "description": "Cross-platform WebCrypto & legacy compatibility test vectors for simple-sync-kit",
+  "primitives": {
+    "password_kdf": "PBKDF2-HMAC-SHA256",
+    "standard_kdf_iterations": 100000,
+    "legacy_jianzhang_kdf_iterations": 60000,
+    "pin_kdf_iterations": 20000,
+    "symmetric_cipher": "AES-256-GCM",
+    "symmetric_iv_bytes": 12,
+    "symmetric_tag_bits": 128,
+    "asymmetric_envelope": "RSA-OAEP-2048-SHA256",
+    "chunk_size_bytes": 4194304,
+    "chunk_magic_v2": "SSE1",
+    "chunk_magic_legacy_jiankang": "JKE1"
+  },
+  "pbkdf2_vectors": [
+    {
+      "id": "standard-100k-v1",
+      "password": "simple-sync-test-password",
+      "salt_b64": "MDEyMzQ1Njc4OWFiY2RlZg==",
+      "iterations": 100000,
+      "key_len_bytes": 32,
+      "expected_hex": "bdb3ec46ebf841bee57f3893e86a66b2ceaf5bff7599f218a36ce1d295cab59a"
+    },
+    {
+      "id": "jianzhang-60k-legacy",
+      "password": "jianzhang-legacy-password",
+      "salt_b64": "MDEyMzQ1Njc4OWFiY2RlZg==",
+      "iterations": 60000,
+      "key_len_bytes": 32,
+      "expected_hex": "d736919aaab2c04a4172386121e3b801b28e46b948fb9e726167a714eaab162d"
+    }
+  ],
+  "sha256_vectors": [
+    {
+      "input": "simple-sync-kit",
+      "expected_hex": "678a511980b7110a360269f5c79a219315e08f2ddd2a9ab923a06ee5ebd34e4d"
+    }
+  ]
+}

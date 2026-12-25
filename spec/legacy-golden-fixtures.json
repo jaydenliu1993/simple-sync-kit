@@ -1,0 +1,87 @@
+{
+  "version": "1.0.0",
+  "description": "Golden Fixtures representing real production legacy layouts and QR pairing tokens from jianzhang-ledger and jiankang-app",
+  "jianzhang_legacy": {
+    "members_auth": {
+      "format": "jianzhang_members_auth_v2",
+      "updated_at": "2026-12-20 10:00:00",
+      "members": [
+        {
+          "username": "admin",
+          "display_name": "管理员",
+          "role": "admin",
+          "password_hash": "pbkdf2_sha256$100000$MDEyMzQ1Njc4OWFiY2RlZg==$dummyhash",
+          "updated_at": "2026-12-20 10:00:00"
+        }
+      ],
+      "deleted_members": []
+    },
+    "sync_manifest": {
+      "format": "jianzhang_sync_manifest_v1",
+      "updated_at": "2026-12-20 10:05:00",
+      "shards": ["e2ee_private_admin_日常账本_11223344__dev_win01.jzsync.json"],
+      "shard_hashes": {
+        "e2ee_private_admin_日常账本_11223344__dev_win01.jzsync.json": "abc123def456"
+      }
+    },
+    "qr_jzcfg3_payload": {
+      "t": [
+        {
+          "id": "nutstore_dav",
+          "n": "坚果云 WebDAV",
+          "ty": "w",
+          "p": "jianguoyun",
+          "wu": "https://dav.jianguoyun.com/dav/SimpleSyncTest/",
+          "wusr": "demo@example.com",
+          "wpwd": "app-secret-token"
+        }
+      ],
+      "pol": {
+        "d": 5,
+        "i": 120
+      }
+    }
+  },
+  "jiankang_legacy": {
+    "manifest": {
+      "app": "jiankang-app",
+      "app_name": "简康 WellLedger",
+      "app_version": "1.3.6",
+      "db_schema_version": 4,
+      "sync_protocol_version": 1,
+      "min_compatible_client_protocol": 1,
+      "privacy_mode": "plain_vault_enc_auth",
+      "last_device_id": "win-desk-01",
+      "updated_at": "2026-12-25T16:00:00.000Z"
+    },
+    "auth_members": {
+      "schema": "jiankang_auth_v1",
+      "updated_at": "2026-12-25T16:00:00.000Z",
+      "members": [
+        {
+          "member_uuid": "mem-001",
+          "username": "liuzhe",
+          "display_name": "刘喆",
+          "role": "member",
+          "password_hash": "pbkdf2_sha256$100000$MDEyMzQ1Njc4OWFiY2RlZg==$dummyhash",
+          "updated_at": "2026-12-25T16:00:00.000Z"
+        }
+      ]
+    },
+    "index_manifest": {
+      "protocol_version": 1,
+      "updated_at": "2026-12-25T16:00:00.000Z",
+      "shards": [
+        "database/shards/prof-001/shard__dev_win-desk-01.jksync.json"
+      ],
+      "attachments": {
+        "att-001": {
+          "rel_path": "vaults/刘喆_prof001/visits/2026/2026-09-12_朝阳医院_感冒_visit01/invoices/invoice_att001.pdf",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "encrypted": false,
+          "size": 12
+        }
+      }
+    }
+  }
+}

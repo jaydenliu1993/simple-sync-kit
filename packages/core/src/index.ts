@@ -1,2 +1,2 @@
-export const SIMPLE_SYNC_KIT_VERSION = '1.0.0';
-export const SIMPLE_SYNC_LAYOUT_VERSION = 2;
+export * from './types';
+export * from './layout';

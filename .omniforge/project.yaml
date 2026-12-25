@@ -1,0 +1,97 @@
+schema_version: 1
+project:
+  name: simple-sync-kit-monorepo
+  version_source: package.json#version
+  stack_adapter: generic-monorepo
+  base_branch: main
+platforms: {}
+ownership_zones:
+  ssot_contracts:
+    paths:
+      - spec/**
+      - packages/core/src/types.ts
+      - packages/core/src/layout.ts
+    owner_role: protocol_architect
+    readonly_for_workers: true
+  core_engine:
+    paths:
+      - packages/core/**
+    owner_role: dev_core
+  node_desktop:
+    paths:
+      - packages/node/**
+    owner_role: dev_windows
+  cf_worker_proxy:
+    paths:
+      - packages/worker/**
+    owner_role: dev_server
+  react_headless:
+    paths:
+      - packages/react-headless/**
+    owner_role: dev_core
+  react_ui:
+    paths:
+      - packages/react-ui/**
+    owner_role: dev_core
+  acceptance_tests:
+    paths:
+      - tests/**
+    owner_role: qa_interop
+    readonly_for_workers: true
+verification_gates:
+  local_fast:
+    - npm run build
+    - npm test
+  interop_matrix:
+    - npm test
+  parity_pairs: []
+  enabled_commercial_packs:
+    - pack-cross-sync
+    - pack-crypto-security
+    - pack-store-compliance
+concurrency:
+  max_parallel_workers: 4
+  worktree_root: ..\.omniforge-worktrees\simple-sync-kit-monorepo
+  port_base: 21000
+  port_stride: 20
+  conflict_guard: strict
+long_running:
+  loop_mode: clean_slate_ralph
+  max_iterations_per_task: 6
+  stall_timeout_minutes: 20
+  escalate_after_same_error: 2
+  task_budget_usd: 8
+  overnight_budget_usd: 60
+  max_wall_clock_hours: 8
+  cross_family_adversarial: true
+models:
+  tier1_reasoning:
+    runner: agy
+    primary_model: gemini-4-neon-high
+    fallback_model: claude-opus-5-5-high
+    family: gemini
+    effort: high
+    mode: auto
+    timeout_seconds: 600
+  tier2_coding:
+    runner: agy
+    primary_model: claude-sonnet-5-5-medium
+    fallback_model: gemini-4-carbon-medium
+    family: claude
+    effort: medium
+    mode: auto
+    timeout_seconds: 600
+  tier3_utility:
+    runner: agy
+    primary_model: gemini-4-hydrogen-low
+    fallback_model: claude-sonnet-5-5-low
+    family: gemini
+    effort: low
+    mode: auto
+    timeout_seconds: 180
+github_ci:
+  enabled: false
+  repo: jaydenliu1993/simple-sync-kit
+  poll_interval_seconds: 30
+  timeout_minutes: 25
+  workflows: {}

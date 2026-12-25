@@ -1,0 +1,120 @@
+{
+  "milestone": "simple-sync-kit v1.0.0 — Universal Local-First Sync SDK (Core + Node + CF Worker + React Headless & UI + Seamless Layout v2 Auto-Migration)",
+  "tasks": [
+    {
+      "id": "ssk-01-core-crypto-pairing",
+      "title": "实现平台无关加密层与跨端二维码配对协议",
+      "description": "严格遵循 packages/core/src/types.ts、packages/core/src/layout.ts 与 spec/crypto-test-vectors.json、spec/protocol-spec.json，实现两大核心模块（零 Node.js 依赖，100% WebCrypto + pako）：\n1. packages/core/src/crypto/index.ts：\n   - 基础编码与哈希：bytesToBase64, base64ToBytes, bytesToBase64Url, randomBytes, randomBase64, generateUuid, sha256Hex\n   - 口令派生与校验：deriveKeyBytesFromPassword(password, saltB64, iterations=100000), hashPassword(password, existingSaltB64?, iterations=100000), verifyPassword(password, storedHash)（常量时间比对）\n   - AES-256-GCM：importAesKeyFromRaw, encryptBytesAesGcm(plain, rawKeyBytes, aad?), decryptBytesAesGcm(env, rawKeyBytes, aad?), encryptJsonWithKey, decryptJsonWithKey\n   - 4MB 分块二进制加解密：encryptChunkedBinary(plain, keyB64) 使用 4B 魔数 'SSE1' + 4B chunkSize LE + 4B chunkCount LE + 12B baseNonce + [4B len LE][ct]；decryptChunkedBinary(encoded, keyB64) 必须透明兼容解密 'SSE1' 与简康旧版 'JKE1' (.jkenc)！\n   - 账号三层密钥束（PBKDF2 -> KEK -> UMK -> RSA-OAEP-2048）：createUserKeyBundle(password, iterations=100000), unlockUserKeyBundle(password, bundle), rewrapUmkWithNewPassword(umkB64, newPassword, iterations=100000), wrapKeyWithRsaPublic, unwrapKeyWithRsaPrivate\n   - 简账历史 E2EE 分片信封透明兼容：isLegacyJianzhangShardEnvelope, buildLegacyJianzhangShardAad, encryptLegacyJianzhangShard, decryptLegacyJianzhangShard（兼容 jianzhang_e2ee_shard_v3 与带 AAD 的 v4）\n2. packages/core/src/pairing/index.ts：\n   - 统一配对协议 SMPCFG1（DeflateRaw 压缩 + 可选 PIN [PBKDF2 20000 轮 + 紧凑单段 base64url salt.iv.ct] + 自动分片 MAX_SINGLE=520 / SLICE_SIZE=420 / SMPCFG1P:i/n:crc16:part + 通用 HTTPS 链接 #sync=...）：encodePairingConfig, wrapQrChunkAsUniversalUrl, extractQrConfigToken, buildAndroidAppIntentUrl, parseMultipartQrChunk（兼容 SMPCFG1P 与 JKCFG1P）, isPinProtectedPairingToken（兼容 SMPCFG1:1: 与 JKCFG1:1:）\n   - 向下全兼容解码器 decodePairingToken(rawToken, pin?)：自动识别并解码 SMPCFG1:、JKCFG1:（含旧版 JSON-wrapped PIN）、JZCFG3:、JZCFG2:（大小写不敏感前缀与 #sync=/#jkcfg= 网址提取），统一输出 PairingDecodeResult\n   - 导入合并器 applyDecodedPairingTargets(existingTargets, incomingTargets, mode='overwrite_cloud')：'overwrite_cloud' 模式干净替换云端目标并保留桌面端 local_dir；'merge' 模式按 id 或归一化 (type+endpoint) 覆盖去重。\n注意：禁止修改 packages/core/src/types.ts、layout.ts 与 index.ts，本任务仅写 packages/core/src/crypto/** 与 packages/core/src/pairing/**。",
+      "role": "dev_core",
+      "platform": "shared",
+      "depends_on": [],
+      "owned_paths": [
+        "packages/core/src/crypto/**",
+        "packages/core/src/pairing/**"
+      ],
+      "priority": 100
+    },
+    {
+      "id": "ssk-02-core-adapters-presets",
+      "title": "实现全协议存储适配器、抗限流错误诊断与 26+ 云盘预设库",
+      "description": "严格遵循 packages/core/src/types.ts 与 packages/core/src/layout.ts，在 packages/core/src/adapters/** 与 packages/core/src/presets/** 实现平台无关（零 Node 依赖）的存储适配与预设体系：\n1. packages/core/src/adapters/errors.ts：\n   - formatHttpStorageError(resp, actionLabel, targetName)：解析响应体（清理 HTML/style/script/标签，截断 160 字符），针对 401/403/429/503/507 输出清晰可排障中文提示并构造结构化 SyncError（含 code, status, retryable, detail, targetName）。\n   - fetchWithRateLimitRetry(fetchFn, url, init, options?)：遇到 429/503 自动指数+抖动退避重试（默认最多重试 2 次，支持自定义 retryDelaysMs 便于测试零等待）。\n2. packages/core/src/adapters/webdav.ts：\n   - normalizeWebDavBaseUrl, encodeUrlPathSegments, WebDavAdapter（实现 ISyncStorageAdapter）：\n   - 凭据自动 .trim() + UTF-8 安全 TextEncoder Base64 Basic Auth；所有请求强制 credentials: 'omit'！\n   - testConnection() 用 PUT + DELETE 验证真实写权限并返回 latency_ms 与错误码；\n   - ensureDir() 逐级 MKCOL 并缓存已建目录；\n   - getFile() 与 getFileConditional(relPath, ifNoneMatch?)（支持 If-None-Match 返回 304 notModified=true + etag）；\n   - putFile() 自动 ensureDir 并返回 { etag }；deleteFile()；moveFile() 使用 MOVE + Destination + Overwrite: T；\n   - listFiles(relDir?) 支持 PROPFIND Depth: 1 轻解析 XML href/collection/etag 兜底（供旧版迁移发现用）。\n3. packages/core/src/adapters/s3.ts：\n   - S3CompatibleAdapter（纯 WebCrypto AWS SigV4，兼容阿里云 OSS / 腾讯云 COS / Cloudflare R2 / MinIO / AWS S3）：支持 path-style 与 virtual-host-style、getFileConditional (If-None-Match)、putFile、deleteFile、服务端 CopyObject+DELETE 实现 moveFile()（不支持时返回 false）、429/503 重试与 testConnection()。\n4. packages/core/src/adapters/serverApi.ts：\n   - ServerApiAdapter：Bearer Token、/v1/health、/v1/files、4MB 分块续传 /v1/files/chunk、/v1/files/move、429/503 重试。\n5. packages/core/src/adapters/memory.ts：\n   - MemoryStorageAdapter：完整内存实现 ISyncStorageAdapter（含 ETag、supportsMove 开关、listFiles、操作统计 stats、故障注入 injectFault 模拟 401/429/503/507 与中途断网），供自动化测试使用。\n6. packages/core/src/adapters/index.ts：统一导出并实现 createCoreStorageAdapter(target, fetchFn, options?)。\n7. packages/core/src/presets/index.ts：\n   - SYNC_TARGET_PRESETS（26 个分类预设：国内 WebDAV [坚果云/Alist/123云盘/PikPak]、海外 WebDAV [InfiniCLOUD/Koofr/pCloud/Box/Yandex]、自建 WebDAV [Nextcloud/群晖飞牛NAS/自定义]、S3 对象存储 [Cloudflare R2/阿里云OSS/腾讯云COS/MinIO-AWS S3]、本地网盘目录 [坚果云本地/百度/夸克/OneDrive/iCloud/Google Drive/Dropbox/NAS SMB/自定义]、自建服务器 [公网HTTPS/局域网Docker]）\n   - 辅助工具：buildTargetFromPreset(preset, appId?), normalizeTargetEndpoint(target), isTargetConfigured(target), resolveActiveSyncTargets(targets, platform, specificTargetId?), summarizeSyncStatus(targets, platform), getSyncTargetTypeLabel(type), getSyncProviderLabel(provider)。\n注意：禁止修改 types.ts、layout.ts、index.ts。",
+      "role": "dev_core",
+      "platform": "shared",
+      "depends_on": [],
+      "owned_paths": [
+        "packages/core/src/adapters/**",
+        "packages/core/src/presets/**"
+      ],
+      "priority": 100
+    },
+    {
+      "id": "ssk-03-worker-proxy",
+      "title": "实现 Cloudflare Worker 同源流式 /dav/* 代理模块",
+      "description": "在 packages/worker/src/** 实现可一行复用的 Cloudflare Workers WebDAV 流式代理模块：\n1. packages/worker/src/proxy.ts：\n   - 定义 WebDavProxyOptions：upstreamOrigin（默认 'https://dav.jianguoyun.com'）、pathPrefix（默认 '/dav/'）、userAgent（默认 'SimpleSyncKit-WebDAV/1.0'）、allowedOrigins（CORS 配置，默认 '*'）、fetchFn（可选依赖注入，便于 Vitest 单测不发真实网络请求）、extraUpstreamRoutes（可选前缀到上游域名的显式白名单映射，严格防 SSRF，绝不接受用户任意 URL 透传）。\n   - 实现 handleWebDavProxy(request: Request, options?: WebDavProxyOptions): Promise<Response>：\n     * 支持方法白名单：GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, OPTIONS（其余返回 405）；\n     * 处理 OPTIONS 预检返回 204 + 完整 CORS 头（含 Authorization, Content-Type, Cache-Control, Depth, Destination, Overwrite, If-None-Match, If-Match 及 Expose ETag/Content-Length/Last-Modified）；\n     * 转发请求头白名单，设置自定义 User-Agent；\n     * 安全重写 WebDAV MOVE 的 Destination 请求头至目标上游 Origin（校验路径前缀与禁止路径穿越，防跨主机重定向 SSRF）；\n     * 全程流式透传 request.body 与 upstreamResp.body（零内存缓冲大附件）；\n     * **关键安全修复**：强制从上游响应头中 `respHeaders.delete('www-authenticate')`，防止 iOS Safari / 移动端浏览器弹出原生 Basic Auth 框或缓存脏凭据！\n     * 强制响应头 `Cache-Control: no-store`；错误日志严格不打印 Authorization 或敏感凭据。\n   - 实现 createWebDavProxyWorker(options?: WebDavProxyOptions)：返回标准 Cloudflare Worker `{ fetch(request, env) }`，匹配 pathPrefix 走代理，其余走 `env.ASSETS.fetch` 并带 SPA `/index.html` 回退。\n2. packages/worker/src/index.ts：统一导出全部 API、类型与 WORKER_PROXY_VERSION。",
+      "role": "dev_server",
+      "platform": "server",
+      "depends_on": [],
+      "owned_paths": [
+        "packages/worker/**"
+      ],
+      "priority": 95
+    },
+    {
+      "id": "ssk-04-node-extensions",
+      "title": "实现 Electron/Node 本地目录适配器、国内 WebDAV 绕代理直连与快照工具",
+      "description": "在 packages/node/src/** 实现桌面端 Node.js / Electron 专属能力（复用 @simple-sync-kit/core 类型与核心适配器）：\n1. packages/node/src/localDirAdapter.ts：\n   - LocalDirAdapter（实现 ISyncStorageAdapter）：\n     * 严格 path.resolve 路径穿越防护（拒绝逃逸 rootDir）；\n     * testConnection() 检查目录存在性并用临时探针文件验证读写权限；\n     * ensureDir() 递归 mkdirSync；\n     * getFile() 与 getFileConditional(relPath, ifNoneMatch?)（用 `W/\"<size>-<mtimeMs>\"` 作为稳定 ETag 支持 304 跳过）；\n     * putFile() 原子写入（写 `.tmp_<ts>_<rand>` 后 `renameSync`，避免同步网盘读到半截文件）并返回 ETag；\n     * deleteFile() 安全删除；\n     * moveFile() 原地 `renameSync` 零拷贝移动（目录不存在自动 mkdirSync，目标已存在安全覆盖）；\n     * listFiles(relDir?) 递归列出文件与目录用于旧版布局迁移探测。\n2. packages/node/src/directFetch.ts：\n   - isDomesticDirectHost(url: string): boolean（识别 jianguoyun.com、localhost、127.0.0.1、192.168.*、10.*、172.16-31.*）；\n   - createDirectChinaWebDavFetch(options?: { directBypassProxy?: boolean; directFetch?: FetchLike; proxyFetch?: FetchLike }): FetchLike：\n     * 当 directBypassProxy !== false 且命中直连域名时优先走 directFetch（Node 原生直连绕过系统代理/VPN），失败时回退 proxyFetch；\n     * 当走 proxyFetch（例如 Electron net.fetch）遇到 502/503/504 且目标为国内/局域网域名时，自动切直连重试一次！\n3. packages/node/src/snapshot.ts：\n   - compressGzip(data: Uint8Array): Uint8Array 与 decompressGzip(data: Uint8Array): Uint8Array（基于 node:zlib）。\n4. packages/node/src/index.ts：\n   - 统一导出上述模块，并提供 createNodeStorageAdapter(target: SyncTargetConfig, options?)：对 local_dir 返回 LocalDirAdapter，对 webdav/s3/server_api 注入 createDirectChinaWebDavFetch 并委托给 @simple-sync-kit/core 的 createCoreStorageAdapter（同时保留对 core 中 createCoreStorageAdapter 或直接导入 WebDavAdapter/S3CompatibleAdapter/ServerApiAdapter 的兼容）。",
+      "role": "dev_windows",
+      "platform": "windows",
+      "depends_on": [
+        "ssk-02-core-adapters-presets"
+      ],
+      "owned_paths": [
+        "packages/node/**"
+      ],
+      "priority": 90
+    },
+    {
+      "id": "ssk-05-core-engine-migrator",
+      "title": "实现统一目录 v2 自动无感迁移状态机、两阶段同步引擎与防限流自动调度器",
+      "description": "在 packages/core/src/migrator/**、engine/**、scheduler/** 与 packages/core/src/index.ts 实现 simple-sync-kit 核心编排大脑（100% 平台无关，零 Node 依赖）：\n1. packages/core/src/migrator/index.ts（SimpleSyncMigrator）：\n   实现完整的四阶段「强行统一目录 + 自动无感切换」迁移状态机（参见 spec/protocol-spec.json）：\n   - 阶段 1 探测与双读：detectLegacyLayout(adapter, appId) 检测 `<app_id>/manifest.json` (layout_version>=2)；若不存在，自动探测简账旧结构（sync_manifest.jzindex.json / members_auth.jzauth.json）与简康旧结构（database/index_manifest.json / config/auth_members.jya.json / 根 manifest.json）；readAuthWithLegacyFallback(adapter, appId) 优先读 `<app_id>/config/auth_members.enc.json`，不存在时自动回退读旧路径（保证先升手机后升电脑也能登录）。\n   - 阶段 2 断点幂等迁移 + 附件原地 MOVE：ensureMigratedOrSweep(params)：\n     * 维护 `<app_id>/index/migration_checkpoint.json` 支持断点续迁；\n     * 完整读取旧版 auth、app_settings、全部分片（透明解密 jianzhang v3/v4 或 jiankang E2EE 分片，调用 delegate.mergeLegacyShard 或 delegate.mergeScopeShard 收敛进本地）；\n     * 迁移大附件时优先调用服务端原地 `adapter.moveFile(oldRel, newVaultRel)` 零流量搬迁；不支持 MOVE 返回 false 时自动降级为 getFile + putFile 复制迁移，并记录 moved_count / copied_count；\n     * 写出新布局 `<app_id>/config/`、`<app_id>/shards/`、`<app_id>/index/index_manifest.json`，并更新根目录 `.simple-sync/registry.json`（保留目录内其他 app_id 条目，做到多软件共用同一坚果云目录零冲突！）；\n     * 若从简康旧布局迁出，自动把旧根 `manifest.json` 的 `min_compatible_client_protocol` 抬升至 99，引导老客户端升级；\n     * **最后一步才原子写入 `<app_id>/manifest.json`**（记录 migration 元信息与 14 天 grace_until）并删除 checkpoint，确保中途断网或 429 限流下次自动接着迁、旧数据丝毫无损！\n   - 阶段 3 宽限期防老端掉队：已迁移且处于 grace_until 内且未清理时，顺手比对旧索引文件哈希；若发现老设备又往旧路径写了新数据，自动增量捞取合并进新布局并更新 last_legacy_index_hash。\n   - 阶段 4 安全收口清理：cleanupMigratedLegacyFiles(adapter, appId, { force?: boolean, now?: Date })，校验迁移确实完成后（超过宽限期或 force=true）删除 legacy_paths_snapshot 中的旧根文件并在 manifest.json 写入 legacy_cleaned_at。\n2. packages/core/src/engine/index.ts（SimpleSyncEngine）：\n   - 内置全局单飞锁（syncInFlight），防止并发重入；\n   - pullAuthBeforeLogin(targets)：登录前自动从全部已启用目标双读拉取认证快照并合并进 delegate；\n   - syncSingleTarget(target, options?)：先做协议最低版本守卫（remote.min_compatible_client_protocol > 2 直接拦截报 PROTOCOL_INCOMPATIBLE 保护新端数据）；执行 migrator.ensureMigratedOrSweep；Pull 阶段按需拉取 auth、appSettings、secrets、其他设备分片（利用 shard_hashes + ETag/If-None-Match 零流量跳过未变分片）、缺失附件（自动解密 .ssenc/.jkenc）；Push 阶段严格 dirty-only 哈希门控（只推送变更分片，空同步 0 写入）、附件路径变更优先 MOVE、按天调用可选 createCompressedSnapshot 写入 snapshots/、更新 index_manifest.json + manifest.json + registry.json。\n   - syncAll(targets, options?)：两阶段编排（Phase A 按目标串行 Pull 收敛 → Phase B 并发 Promise.all Push，单目标失败互不阻塞，返回完整汇总及 rate_limited 信号）。\n3. packages/core/src/scheduler/index.ts（SyncScheduler）：\n   - 支持配置 SyncPolicyConfig：写入防抖自动推 notifyLocalChange()（默认 3s）、登录后自动拉 notifyLogin()（默认 300ms）、定时轮询 start()/stop()（默认 180s）、遇 429/503 自动进入 10 分钟限流冷却（可配置 rate_limit_cooldown_seconds）并屏蔽非强制轮询、支持 clearCooldown()、getState()、subscribe(listener)、dispose()。\n4. packages/core/src/index.ts：完整导出 types、layout、crypto、pairing、adapters、presets、migrator、engine、scheduler 全部公共符号。",
+      "role": "dev_core",
+      "platform": "shared",
+      "depends_on": [
+        "ssk-01-core-crypto-pairing",
+        "ssk-02-core-adapters-presets"
+      ],
+      "owned_paths": [
+        "packages/core/src/engine/**",
+        "packages/core/src/migrator/**",
+        "packages/core/src/scheduler/**",
+        "packages/core/src/index.ts"
+      ],
+      "priority": 90
+    },
+    {
+      "id": "ssk-06-react-headless",
+      "title": "实现零样式 React 18 Headless Hooks（自由自画 UI 层）",
+      "description": "在 packages/react-headless/src/** 实现零样式、纯逻辑与状态机的 React 18 Hooks（对标 Radix UI / Clerk headless 架构），供希望完全自画界面的宿主软件和 @simple-sync-kit/react-ui 共同复用：\n1. packages/react-headless/src/useSyncTargets.ts：\n   - 管理 SyncTargetConfig[] 列表与 SyncPolicyConfig；提供 addTargetFromPreset(presetKey, appId?), addCustomTarget(target), updateTarget(id, patch), removeTarget(id), toggleTarget(id, enabled), updatePolicy(patch), testTargetConnection(target)（记录 testingTargetId 与按目标缓存的 StorageTestResult）, cleanupLegacyLayout(target, force?)；\n   - 支持受控/非受控模式与 onChange 持久化回调，暴露 presets（26 个预设列表，可按 platform='desktop'|'mobile' 自动过滤 local_dir）。\n2. packages/react-headless/src/useSyncRunner.ts：\n   - 封装 SimpleSyncEngine + SyncScheduler，暴露：state (SyncSchedulerState), isSyncing, cooldownRemainingSec（1 秒刷新实时倒计时）, lastResult, migrationReports, syncAll(force?), syncTarget(targetId), pullAuthBeforeLogin(), notifyLocalChange(), clearCooldown()。\n3. packages/react-headless/src/useDevicePairing.ts：\n   - 导出模式：选择目标、可选 4~8 位 PIN、可选 universalBaseUrl（如 https://app.example.com/ -> #sync=...）、调用 encodePairingConfig + qrcode.toDataURL 生成高清稀疏二维码图片数组（支持多分片翻页 activeSliceIndex / totalSlices），返回 excludedLocalDirCount 提示；\n   - 导入模式：统一单入口解码 decodeTextInput(rawText, pin?) 与 decodeImageFile(file, pin?)（浏览器 Canvas + jsQR 解码），内置多分片收集器（SMPCFG1P / JKCFG1P 进度与 CRC 校验）、PIN 需求检测（needPin）、解码预览 decodedPreview 与确认落盘 applyImported(mode='overwrite_cloud'|'merge')。\n4. packages/react-headless/src/index.ts：完整导出全部 Hooks 与类型。",
+      "role": "dev_core",
+      "platform": "shared",
+      "depends_on": [
+        "ssk-05-core-engine-migrator"
+      ],
+      "owned_paths": [
+        "packages/react-headless/**"
+      ],
+      "priority": 85
+    },
+    {
+      "id": "ssk-07-react-ui",
+      "title": "实现国际化商业级开箱 React UI 组件库（支持 CSS 变量换肤与插槽扩展）",
+      "description": "基于 @simple-sync-kit/react-headless，在 packages/react-ui/src/** 实现对标国际商业软件标准（简洁克制、零冗余按钮、高可读层级、无障碍 aria 属性）的开箱组件：\n1. packages/react-ui/src/styles.ts：\n   - 定义语义化 CSS 变量主题体系（--ssk-accent, --ssk-accent-hover, --ssk-accent-fg, --ssk-bg, --ssk-surface, --ssk-surface-muted, --ssk-border, --ssk-text, --ssk-text-muted, --ssk-success, --ssk-warning, --ssk-danger, --ssk-radius），导出 SIMPLE_SYNC_THEME_CSS 与幂等样式注入函数 injectSimpleSyncStyles()（宿主软件无需依赖 Tailwind 即可开箱美观，且覆盖 CSS 变量即可 1 行换品牌色）。\n2. packages/react-ui/src/SyncSettingsPanel.tsx：\n   - 完整同步设置面板：多目标卡片列表（展示协议类型、方向、连通性测试结果与上次同步状态）、26+ 分类云盘/NAS 预设选择弹窗（按国内/海外/自建/对象存储/本地目录清晰分组，mobile 端自动隐藏 local_dir）、可开关的附件/隐私模式配置区（通过 features?: { attachments?: boolean; privacyMode?: boolean; localDir?: boolean; policy?: boolean } 灵活适配简账/简康/新软件）、自动同步策略设置区（防抖推送/登录拉取/定时轮询/国内直连）、低打扰的旧目录迁移收口提示条（仅在检测到可清理旧目录时展示），以及 slots（headerExtra / targetFooter / emptyState）与 classNames 扩展点。\n3. packages/react-ui/src/DevicePairModal.tsx：\n   - 跨端设备配对弹窗（导出配对码 | 扫码导入）：导出区展示二维码、多分片翻页、通用 #sync= 网址复制与可选 PIN 保护，并清晰提示已自动跳过桌面本地目录；导入区仅保留统一的「扫码 / 选图识别二维码」单入口 + 文本粘贴兜底 + 目标覆盖预览与确认（绝不堆砌冗余重复按钮）。\n4. packages/react-ui/src/SyncStatusButton.tsx：\n   - 顶栏/侧栏同步状态按钮：清晰反馈空闲、同步中、限流冷却倒计时（MM:SS）与错误状态。\n5. packages/react-ui/src/index.ts：统一导出所有组件、主题样式函数与 Props 类型。",
+      "role": "dev_core",
+      "platform": "shared",
+      "depends_on": [
+        "ssk-06-react-headless"
+      ],
+      "owned_paths": [
+        "packages/react-ui/**"
+      ],
+      "priority": 80
+    },
+    {
+      "id": "ssk-08-qa-interop-matrix",
+      "title": "构建全维度自动化测试与无缝迁移黄金样本回归矩阵",
+      "description": "作为独立 QA 角色（严禁修改 packages/ 下业务源码），在 tests/** 编写并跑通覆盖全部商业红线与跨端互通场景的 Vitest 测试矩阵：\n1. tests/crypto-vectors.test.ts：校验 spec/crypto-test-vectors.json 的 SHA-256 与 PBKDF2 (100k & 60k) 向量、密码校验常量时间、AES-GCM AAD 防篡改、UMK+RSA-OAEP 密钥束创建/解锁/改密重包、4MB 分块 SSE1 加解密与旧版 JKE1 (.jkenc) 透明解密、简账 v3/v4 私有与共享分片信封加解密。\n2. tests/pairing-protocol.test.ts：测试 SMPCFG1 无 PIN / 带 PIN / 多分片 SMPCFG1P / 通用 #sync= 网址 / Android Intent URI；使用 spec/legacy-golden-fixtures.json 验证对简账 JZCFG3:/JZCFG2: 与简康 JKCFG1:/JKCFG1P:/#jkcfg= 的 100% 向下兼容解码；验证 overwrite_cloud 干净覆盖旧失效目标同时保留桌面 local_dir，以及 export 时自动剔除 local_dir。\n3. tests/adapters-and-proxy.test.ts：测试 WebDavAdapter（credentials:'omit'、凭据 trim、401/403/429/503/507 中文响应体解析、429/503 退避重试、ETag/If-None-Match 304 跳过、PUT+DELETE 探测、MOVE、PROPFIND 解析）、S3CompatibleAdapter（SigV4 签名头、path/virtual-host URL、CopyObject MOVE）、ServerApiAdapter（4MB 分块上传、MOVE）、Cloudflare Worker 代理（强校验 401 响应必须剥离 WWW-Authenticate、MOVE Destination 安全重写、SSRF 路径与非白名单方法拦截、OPTIONS CORS）、Node LocalDirAdapter（路径穿越拦截、原子写、瞬时 rename MOVE、ETag）与 createDirectChinaWebDavFetch（502/503/504 自动切直连重试）。\n4. tests/migration-and-engine.test.ts：核心大考！基于 MemoryStorageAdapter + LocalDirAdapter 完整验证：\n   - 简康旧布局（含多张附件 vaults/）自动探测 → 原地 MOVE 零重传迁移 → 原子写 manifest.json → 抬升旧 manifest 协议版本；\n   - 不支持 MOVE 的网盘自动降级为复制迁移且零丢文件；\n   - 中途模拟 429/断网中断迁移，下次同步从 checkpoint 断点续迁最终 100% 收敛且旧文件完好；\n   - 简账旧布局（flat sync_manifest.jzindex.json + members_auth.jzauth.json + E2EE v4 分片）自动无感切换至 jianzhang/ 标准目录；\n   - 迁移前登录双读 auth（手机先升级、电脑未升级仍可一次拉取账号登录）；\n   - 14 天宽限期增量捞取（未升级老端往旧目录写入新数据，新端自动捞取合并）；\n   - 宽限期后安全清理旧根目录文件；\n   - 多软件命名空间隔离：jiankang 与 jianzhang 共用同一个同步根目录零冲突零覆盖；\n   - 两阶段多目标收敛（设备 A <-> 双目标 <-> 设备 B）、空同步 0 写入、高协议版本阻断、单飞锁、SyncScheduler 防抖推与 429 冷却倒计时。\n5. tests/react-ui.test.tsx（使用 // @vitest-environment jsdom）：测试 useSyncTargets、useSyncRunner、useDevicePairing 与 SyncSettingsPanel / DevicePairModal / SyncStatusButton 渲染、预设筛选、主题变量注入、移动端自动隐藏 local_dir 与导入覆盖确认交互。",
+      "role": "qa_interop",
+      "platform": "shared",
+      "depends_on": [
+        "ssk-03-worker-proxy",
+        "ssk-04-node-extensions",
+        "ssk-05-core-engine-migrator",
+        "ssk-07-react-ui"
+      ],
+      "owned_paths": [
+        "tests/**"
+      ],
+      "priority": 95
+    }
+  ]
+}

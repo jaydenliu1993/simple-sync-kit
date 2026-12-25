@@ -1,0 +1,67 @@
+{
+  "spec_version": "2.0.0",
+  "package_family": "@simple-sync-kit",
+  "layout_version": 2,
+  "protocol_version": 2,
+  "min_compatible_client_protocol": 2,
+  "directory_layout_v2": {
+    "registry": ".simple-sync/registry.json",
+    "app_manifest": "<app_id>/manifest.json",
+    "auth_members": "<app_id>/config/auth_members.enc.json",
+    "app_settings": "<app_id>/config/app_settings.json",
+    "secrets_enc": "<app_id>/config/secrets.enc.json",
+    "index_manifest": "<app_id>/index/index_manifest.json",
+    "migration_checkpoint": "<app_id>/index/migration_checkpoint.json",
+    "shard_template": "<app_id>/shards/<scope_uuid>/dev_<device_id>.ssync.json",
+    "vaults_root": "<app_id>/vaults/",
+    "snapshots_root": "<app_id>/snapshots/"
+  },
+  "legacy_layouts": {
+    "jianzhang": {
+      "app_id": "jianzhang",
+      "probes": ["sync_manifest.jzindex.json", "members_auth.jzauth.json"],
+      "auth_file": "members_auth.jzauth.json",
+      "index_file": "sync_manifest.jzindex.json",
+      "shard_suffixes": [".jzsync.json", ".jzshare.json"]
+    },
+    "jiankang": {
+      "app_id": "jiankang",
+      "probes": ["database/index_manifest.json", "config/auth_members.jya.json", "manifest.json"],
+      "manifest_file": "manifest.json",
+      "auth_file": "config/auth_members.jya.json",
+      "app_settings_file": "config/app_settings.json",
+      "sync_targets_enc_file": "config/sync_targets.enc.json",
+      "recognition_providers_enc_file": "config/recognition_providers.enc.json",
+      "index_file": "database/index_manifest.json",
+      "vaults_prefix": "vaults/",
+      "snapshots_prefix": "database/snapshots/"
+    }
+  },
+  "migration_policy": {
+    "default_grace_period_days": 14,
+    "atomic_manifest_last": true,
+    "prefer_server_side_move": true,
+    "fallback_copy_on_move_unsupported": true,
+    "dual_read_auth_before_login": true,
+    "bump_legacy_jiankang_min_protocol": 99
+  },
+  "pairing_protocol": {
+    "unified_prefix": "SMPCFG1:",
+    "unified_multipart_prefix": "SMPCFG1P:",
+    "universal_url_fragment": "#sync=",
+    "max_single_chunk_len": 520,
+    "slice_size": 420,
+    "pin_pbkdf2_iterations": 20000,
+    "legacy_prefixes_supported": ["JZCFG3:", "JZCFG2:", "JKCFG1:", "JKCFG1P:", "#jkcfg="]
+  },
+  "scheduler_defaults": {
+    "auto_sync_enabled": true,
+    "push_on_change": true,
+    "debounce_seconds": 3,
+    "pull_on_login": true,
+    "login_pull_delay_ms": 300,
+    "poll_interval_seconds": 180,
+    "direct_china_webdav": true,
+    "rate_limit_cooldown_seconds": 600
+  }
+}
