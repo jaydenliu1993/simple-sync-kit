@@ -3606,6 +3606,7 @@ var SimpleSyncEngine = class {
         cacheScope,
         result: this.baseResult(target),
         startedAt: t0,
+        remoteAuthObserved: false,
         remoteAuthExists: false,
         remoteAuthHash: null,
         remoteAuthNotModified: false,
@@ -3673,6 +3674,16 @@ var SimpleSyncEngine = class {
     const now = this.nowFn();
     const remoteManifest = await readJson(adapter, paths.manifest);
     this.guardProtocol(remoteManifest, target);
+    if (this.requireAuthForPush && !delegate.getCurrentUsername()) {
+      if (target.direction !== "push_only") {
+        const dual = await this.migrator.readAuthWithLegacyFallback(adapter, paths.appId);
+        if (dual.snapshot && Array.isArray(dual.snapshot.members)) {
+          result.pulled_records += Number(await delegate.mergeAuthSnapshot(dual.snapshot)) || 0;
+        }
+        if (result.pulled_records > 0) await delegate.persistLocalState?.();
+      }
+      return;
+    }
     s.migration = await this.migrator.ensureMigratedOrSweep({
       adapter,
       delegate,
@@ -3686,6 +3697,7 @@ var SimpleSyncEngine = class {
     }
     if (target.direction === "push_only") return;
     const authRead = await this.readTracked(adapter, cacheScope, paths.authMembers, force);
+    s.remoteAuthObserved = true;
     if (authRead.data) {
       const snap = parseJsonBytes(authRead.data);
       if (snap && Array.isArray(snap.members)) {
@@ -3826,7 +3838,7 @@ var SimpleSyncEngine = class {
     if (canPushAuth && auth && Array.isArray(auth.members)) {
       const localAuthCanon = await canonicalAuthSnapshotHash(auth);
       const cachedAuth = await this.getState(`pushed_auth:${cacheScope}`);
-      const remoteDiffers = !s.remoteAuthExists || s.remoteAuthHash !== null && s.remoteAuthHash !== localAuthCanon || s.remoteAuthNotModified && cachedAuth !== localAuthCanon;
+      const remoteDiffers = s.remoteAuthObserved ? !s.remoteAuthExists || s.remoteAuthHash !== null && s.remoteAuthHash !== localAuthCanon || s.remoteAuthNotModified && cachedAuth !== localAuthCanon : false;
       if (force || remoteDiffers || cachedAuth !== localAuthCanon) {
         await maybeThrottle();
         await writeJson(adapter, paths.authMembers, { ...auth, schema: "simple_sync_auth_v2" });
