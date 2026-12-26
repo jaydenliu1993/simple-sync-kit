@@ -857,7 +857,22 @@ function toNetworkError(e, actionLabel, targetName) {
 // packages/core/src/adapters/webdav.ts
 var PROPFIND_ALLPROP_XML = '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>';
 function normalizeWebDavBaseUrl(url) {
-  return String(url || "").trim().replace(/\/+$/, "");
+  const trimmed = String(url || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  try {
+    const u = new URL(trimmed);
+    const encodedPath = u.pathname.split("/").map((seg) => {
+      if (!seg) return "";
+      try {
+        return encodeURIComponent(decodeURIComponent(seg));
+      } catch {
+        return encodeURIComponent(seg);
+      }
+    }).join("/");
+    return `${u.origin}${encodedPath}`.replace(/\/+$/, "");
+  } catch {
+    return trimmed;
+  }
 }
 function detectPureBrowserPwa() {
   if (typeof window === "undefined" || typeof navigator === "undefined") {
@@ -933,7 +948,8 @@ var WebDavAdapter = class {
   url(rel, trailingSlash = false) {
     const enc4 = encodeUrlPathSegments(rel);
     const full = enc4 ? `${this.baseUrl}/${enc4}` : this.baseUrl;
-    return trailingSlash && !full.endsWith("/") ? `${full}/` : full;
+    const result = trailingSlash && !full.endsWith("/") ? `${full}/` : full;
+    return /[^\x00-\x7f]/.test(result) ? encodeURI(result) : result;
   }
   async req(rel, method, headers = {}, body, trailingSlash = false) {
     if (!this.baseUrl) {

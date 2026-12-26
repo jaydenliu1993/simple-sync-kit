@@ -540,7 +540,10 @@ declare function fetchWithRateLimitRetry(fetchFn: FetchLike, url: string, init?:
 /** Wrap network-level failures (fetch throwing) into a structured retryable SyncError. */
 declare function toNetworkError(e: unknown, actionLabel: string, targetName?: string): SyncError;
 
-/** Trim whitespace and strip trailing slashes from a WebDAV base URL. */
+/**
+ * Trim whitespace, strip trailing slashes, and percent-encode any non-ASCII path segments
+ * so every derived URL (and HTTP `Destination` header in WebDAV MOVE) is guaranteed pure-ASCII ByteString safe.
+ */
 declare function normalizeWebDavBaseUrl(url: string): string;
 interface BrowserWebDavProxyOptions {
     /** Override detection of whether we are running inside a pure HTTPS browser/PWA (not Electron/Capacitor). */

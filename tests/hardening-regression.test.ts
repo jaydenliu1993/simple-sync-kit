@@ -387,4 +387,38 @@ describe('Hardening rules merged from jianzhang-ledger & production incident aud
     expect(mockSyncAll).toHaveBeenLastCalledWith([t], { force: true, queueIfBusy: false });
     scheduler.dispose();
   });
+
+  it('8. WebDavAdapter MOVE with Chinese base URL & Chinese filename sends pure-ASCII ByteString Destination header', async () => {
+    const captured: Array<{ method: string; url: string; destination: string | null }> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      // Constructing real Web Fetch Headers throws TypeError if any value contains code points > 255!
+      const h = new Headers(init?.headers);
+      captured.push({
+        method: init?.method ?? 'GET',
+        url,
+        destination: h.get('Destination'),
+      });
+      return new Response(null, { status: 201 });
+    });
+
+    const adapter = new WebDavAdapter(
+      mkTarget('cn-dav', {
+        webdav_url: 'https://dav.jianguoyun.com/dav/软件同步/DAV/SimpleWell/',
+      }),
+      fetchMock,
+      {},
+      false,
+    );
+
+    const moved = await adapter.moveFile(
+      'vaults/刘喆_0df0dd0f/visits/2026/发票.pdf',
+      'jiankang/vaults/刘喆_0df0dd0f/visits/2026/发票.pdf',
+    );
+    expect(moved).toBe(true);
+    const moveReq = captured.find((c) => c.method === 'MOVE');
+    expect(moveReq).toBeDefined();
+    expect(moveReq!.url).toContain('/dav/%E8%BD%AF%E4%BB%B6%E5%90%8C%E6%AD%A5/DAV/SimpleWell/');
+    expect(moveReq!.destination).toContain('/dav/%E8%BD%AF%E4%BB%B6%E5%90%8C%E6%AD%A5/DAV/SimpleWell/jiankang/vaults/');
+    expect(/[^\x00-\x7f]/.test(moveReq!.destination!)).toBe(false);
+  });
 });

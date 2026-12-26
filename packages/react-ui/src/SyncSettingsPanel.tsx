@@ -54,6 +54,8 @@ export interface SyncSettingsPanelProps extends UseSyncTargetsOptions {
   onFullVerify?: () => void | Promise<unknown>;
   /** Target editing save behavior: `'immediate'` updates live (cursor-safe via local buffer); `'draft'` holds local edits until clicking 保存. Default `'immediate'`. */
   editSaveMode?: 'immediate' | 'draft';
+  /** Explicit color scheme override (`'light'` prevents OS dark-mode mismatch in light-only host apps). */
+  theme?: 'light' | 'dark' | 'auto';
   title?: string;
   disableAutoStyles?: boolean;
 }
@@ -416,6 +418,7 @@ function TargetCard({ target, hook, features, editSaveMode, onSyncTarget, classN
 
 function PresetDialog(props: {
   presets: SyncTargetPreset[];
+  theme?: 'light' | 'dark' | 'auto';
   onPick: (key: string) => void;
   onClose: () => void;
 }) {
@@ -428,9 +431,10 @@ function PresetDialog(props: {
     return () => document.removeEventListener('keydown', onKey);
   }, [props.onClose]);
 
+  const themeAttr = props.theme && props.theme !== 'auto' ? props.theme : undefined;
   return (
-    <div className="ssk-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) props.onClose(); }}>
-      <div className="ssk-dialog ssk-root" role="dialog" aria-modal="true" aria-labelledby="ssk-preset-title">
+    <div className="ssk-overlay" data-ssk-theme={themeAttr} onMouseDown={(e) => { if (e.target === e.currentTarget) props.onClose(); }}>
+      <div className="ssk-dialog ssk-root" data-ssk-theme={themeAttr} role="dialog" aria-modal="true" aria-labelledby="ssk-preset-title">
         <div className="ssk-row">
           <h3 className="ssk-title" id="ssk-preset-title">选择同步服务</h3>
           <button type="button" className="ssk-btn" data-variant="ghost" aria-label="关闭" onClick={props.onClose}>✕</button>
@@ -463,6 +467,7 @@ export function SyncSettingsPanel(props: SyncSettingsPanelProps) {
     onSyncTarget,
     onFullVerify,
     editSaveMode = 'immediate',
+    theme,
     title = '数据同步',
     disableAutoStyles,
     ...hookOptions
@@ -511,8 +516,10 @@ export function SyncSettingsPanel(props: SyncSettingsPanelProps) {
     }
   };
 
+  const themeAttr = theme && theme !== 'auto' ? theme : undefined;
+
   return (
-    <div className={cx('ssk-root', classNames?.root)}>
+    <div className={cx('ssk-root', classNames?.root)} data-ssk-theme={themeAttr}>
       <div className={cx('ssk-header', classNames?.header)}>
         <div>
           <h2 className="ssk-title">{title}</h2>
@@ -610,6 +617,7 @@ export function SyncSettingsPanel(props: SyncSettingsPanelProps) {
       {pickerOpen ? (
         <PresetDialog
           presets={presets}
+          theme={theme}
           onClose={() => setPickerOpen(false)}
           onPick={(key) => {
             hook.addTargetFromPreset(key);

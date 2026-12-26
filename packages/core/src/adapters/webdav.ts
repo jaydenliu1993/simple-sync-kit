@@ -18,9 +18,30 @@ import {
 const PROPFIND_ALLPROP_XML =
   '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>';
 
-/** Trim whitespace and strip trailing slashes from a WebDAV base URL. */
+/**
+ * Trim whitespace, strip trailing slashes, and percent-encode any non-ASCII path segments
+ * so every derived URL (and HTTP `Destination` header in WebDAV MOVE) is guaranteed pure-ASCII ByteString safe.
+ */
 export function normalizeWebDavBaseUrl(url: string): string {
-  return String(url || '').trim().replace(/\/+$/, '');
+  const trimmed = String(url || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    const encodedPath = u.pathname
+      .split('/')
+      .map((seg) => {
+        if (!seg) return '';
+        try {
+          return encodeURIComponent(decodeURIComponent(seg));
+        } catch {
+          return encodeURIComponent(seg);
+        }
+      })
+      .join('/');
+    return `${u.origin}${encodedPath}`.replace(/\/+$/, '');
+  } catch {
+    return trimmed;
+  }
 }
 
 export interface BrowserWebDavProxyOptions {
@@ -131,7 +152,9 @@ export class WebDavAdapter implements ISyncStorageAdapter {
   private url(rel: string, trailingSlash = false): string {
     const enc = encodeUrlPathSegments(rel);
     const full = enc ? `${this.baseUrl}/${enc}` : this.baseUrl;
-    return trailingSlash && !full.endsWith('/') ? `${full}/` : full;
+    const result = trailingSlash && !full.endsWith('/') ? `${full}/` : full;
+    // Guarantee pure-ASCII ByteString even for non-standard relative/custom base URLs
+    return /[^\x00-\x7f]/.test(result) ? encodeURI(result) : result;
   }
 
   private async req(

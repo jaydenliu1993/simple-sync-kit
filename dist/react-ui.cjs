@@ -10,7 +10,7 @@ var jsxRuntime = require('react/jsx-runtime');
 // packages/react-ui/src/styles.ts
 var SIMPLE_SYNC_STYLE_ID = "ssk-react-ui-styles";
 var SIMPLE_SYNC_THEME_CSS = `
-:root, .ssk-root {
+:where(:root) {
   --ssk-accent: #2563eb;
   --ssk-accent-hover: #1d4ed8;
   --ssk-accent-fg: #ffffff;
@@ -26,7 +26,7 @@ var SIMPLE_SYNC_THEME_CSS = `
   --ssk-radius: 10px;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-ssk-theme="light"]), .ssk-root:not([data-ssk-theme="light"]) {
+  :where(:root:not([data-ssk-theme="light"])) {
     --ssk-accent: #3b82f6;
     --ssk-accent-hover: #60a5fa;
     --ssk-bg: #111317;
@@ -36,6 +36,14 @@ var SIMPLE_SYNC_THEME_CSS = `
     --ssk-text: #f2f3f5;
     --ssk-text-muted: #9ca3af;
   }
+}
+:where([data-ssk-theme="light"]) {
+  --ssk-bg: #ffffff;
+  --ssk-surface: #ffffff;
+  --ssk-surface-muted: #f5f6f8;
+  --ssk-border: #e3e5ea;
+  --ssk-text: #14161a;
+  --ssk-text-muted: #6b7280;
 }
 [data-ssk-theme="dark"] {
   --ssk-accent: #3b82f6;
@@ -151,7 +159,11 @@ function injectSimpleSyncStyles(doc) {
   const el = d.createElement("style");
   el.id = SIMPLE_SYNC_STYLE_ID;
   el.textContent = SIMPLE_SYNC_THEME_CSS;
-  d.head.appendChild(el);
+  if (d.head.firstChild) {
+    d.head.insertBefore(el, d.head.firstChild);
+  } else {
+    d.head.appendChild(el);
+  }
   return el;
 }
 function cx(...parts) {
@@ -460,9 +472,10 @@ function PresetDialog(props) {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [props.onClose]);
-  return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "ssk-overlay", onMouseDown: (e) => {
+  const themeAttr = props.theme && props.theme !== "auto" ? props.theme : void 0;
+  return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "ssk-overlay", "data-ssk-theme": themeAttr, onMouseDown: (e) => {
     if (e.target === e.currentTarget) props.onClose();
-  }, children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "ssk-dialog ssk-root", role: "dialog", "aria-modal": "true", "aria-labelledby": "ssk-preset-title", children: [
+  }, children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "ssk-dialog ssk-root", "data-ssk-theme": themeAttr, role: "dialog", "aria-modal": "true", "aria-labelledby": "ssk-preset-title", children: [
     /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "ssk-row", children: [
       /* @__PURE__ */ jsxRuntime.jsx("h3", { className: "ssk-title", id: "ssk-preset-title", children: "\u9009\u62E9\u540C\u6B65\u670D\u52A1" }),
       /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "ssk-btn", "data-variant": "ghost", "aria-label": "\u5173\u95ED", onClick: props.onClose, children: "\u2715" })
@@ -484,6 +497,7 @@ function SyncSettingsPanel(props) {
     onSyncTarget,
     onFullVerify,
     editSaveMode = "immediate",
+    theme,
     title = "\u6570\u636E\u540C\u6B65",
     disableAutoStyles,
     ...hookOptions
@@ -527,7 +541,8 @@ function SyncSettingsPanel(props) {
       setCleaning(false);
     }
   };
-  return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: cx("ssk-root", classNames?.root), children: [
+  const themeAttr = theme && theme !== "auto" ? theme : void 0;
+  return /* @__PURE__ */ jsxRuntime.jsxs("div", { className: cx("ssk-root", classNames?.root), "data-ssk-theme": themeAttr, children: [
     /* @__PURE__ */ jsxRuntime.jsxs("div", { className: cx("ssk-header", classNames?.header), children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { children: [
         /* @__PURE__ */ jsxRuntime.jsx("h2", { className: "ssk-title", children: title }),
@@ -613,6 +628,7 @@ function SyncSettingsPanel(props) {
       PresetDialog,
       {
         presets,
+        theme,
         onClose: () => setPickerOpen(false),
         onPick: (key) => {
           hook.addTargetFromPreset(key);
@@ -623,7 +639,7 @@ function SyncSettingsPanel(props) {
   ] });
 }
 function DevicePairModal(props) {
-  const { open, onClose, defaultTab = "export", universalBaseUrl, className, disableAutoStyles, ...pairingOptions } = props;
+  const { open, onClose, defaultTab = "export", universalBaseUrl, theme, className, disableAutoStyles, ...pairingOptions } = props;
   const pairing = reactHeadless_cjs.useDevicePairing(pairingOptions);
   const [tab, setTab] = react.useState(defaultTab);
   const [text, setText] = react.useState("");
@@ -680,9 +696,10 @@ function DevicePairModal(props) {
   };
   const preview = pairing.decodedPreview;
   const progress = pairing.progress;
-  return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "ssk-overlay", onMouseDown: (e) => {
+  const themeAttr = theme && theme !== "auto" ? theme : void 0;
+  return /* @__PURE__ */ jsxRuntime.jsx("div", { className: "ssk-overlay", "data-ssk-theme": themeAttr, onMouseDown: (e) => {
     if (e.target === e.currentTarget) onClose();
-  }, children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: cx("ssk-dialog", "ssk-root", className), role: "dialog", "aria-modal": "true", "aria-labelledby": "ssk-pair-title", children: [
+  }, children: /* @__PURE__ */ jsxRuntime.jsxs("div", { className: cx("ssk-dialog", "ssk-root", className), "data-ssk-theme": themeAttr, role: "dialog", "aria-modal": "true", "aria-labelledby": "ssk-pair-title", children: [
     /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "ssk-row", children: [
       /* @__PURE__ */ jsxRuntime.jsx("h3", { className: "ssk-title", id: "ssk-pair-title", children: "\u8BBE\u5907\u914D\u5BF9" }),
       /* @__PURE__ */ jsxRuntime.jsx("button", { type: "button", className: "ssk-btn", "data-variant": "ghost", "aria-label": "\u5173\u95ED", onClick: onClose, children: "\u2715" })

@@ -7,7 +7,7 @@
 export const SIMPLE_SYNC_STYLE_ID = 'ssk-react-ui-styles';
 
 export const SIMPLE_SYNC_THEME_CSS = `
-:root, .ssk-root {
+:where(:root) {
   --ssk-accent: #2563eb;
   --ssk-accent-hover: #1d4ed8;
   --ssk-accent-fg: #ffffff;
@@ -23,7 +23,7 @@ export const SIMPLE_SYNC_THEME_CSS = `
   --ssk-radius: 10px;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-ssk-theme="light"]), .ssk-root:not([data-ssk-theme="light"]) {
+  :where(:root:not([data-ssk-theme="light"])) {
     --ssk-accent: #3b82f6;
     --ssk-accent-hover: #60a5fa;
     --ssk-bg: #111317;
@@ -33,6 +33,14 @@ export const SIMPLE_SYNC_THEME_CSS = `
     --ssk-text: #f2f3f5;
     --ssk-text-muted: #9ca3af;
   }
+}
+:where([data-ssk-theme="light"]) {
+  --ssk-bg: #ffffff;
+  --ssk-surface: #ffffff;
+  --ssk-surface-muted: #f5f6f8;
+  --ssk-border: #e3e5ea;
+  --ssk-text: #14161a;
+  --ssk-text-muted: #6b7280;
 }
 [data-ssk-theme="dark"] {
   --ssk-accent: #3b82f6;
@@ -150,7 +158,12 @@ export function injectSimpleSyncStyles(doc?: Document): HTMLStyleElement | null 
   const el = d.createElement('style');
   el.id = SIMPLE_SYNC_STYLE_ID;
   el.textContent = SIMPLE_SYNC_THEME_CSS;
-  d.head.appendChild(el);
+  // Insert at the start of <head> so host app CSS overrides naturally take precedence without specificity wars
+  if (d.head.firstChild) {
+    d.head.insertBefore(el, d.head.firstChild);
+  } else {
+    d.head.appendChild(el);
+  }
   return el;
 }
 

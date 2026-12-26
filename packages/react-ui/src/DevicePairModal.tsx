@@ -10,6 +10,7 @@ export interface DevicePairModalProps extends UseDevicePairingOptions {
   defaultTab?: 'export' | 'import';
   /** Base URL used to build the universal `#sync=` link (e.g. `https://app.example.com/`). */
   universalBaseUrl?: string;
+  theme?: 'light' | 'dark' | 'auto';
   className?: string;
   disableAutoStyles?: boolean;
 }
@@ -17,7 +18,7 @@ export interface DevicePairModalProps extends UseDevicePairingOptions {
 type Tab = 'export' | 'import';
 
 export function DevicePairModal(props: DevicePairModalProps) {
-  const { open, onClose, defaultTab = 'export', universalBaseUrl, className, disableAutoStyles, ...pairingOptions } = props;
+  const { open, onClose, defaultTab = 'export', universalBaseUrl, theme, className, disableAutoStyles, ...pairingOptions } = props;
   const pairing = useDevicePairing(pairingOptions);
   const [tab, setTab] = useState<Tab>(defaultTab);
   const [text, setText] = useState('');
@@ -83,9 +84,11 @@ export function DevicePairModal(props: DevicePairModalProps) {
   const preview = pairing.decodedPreview;
   const progress = pairing.progress;
 
+  const themeAttr = theme && theme !== 'auto' ? theme : undefined;
+
   return (
-    <div className="ssk-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className={cx('ssk-dialog', 'ssk-root', className)} role="dialog" aria-modal="true" aria-labelledby="ssk-pair-title">
+    <div className="ssk-overlay" data-ssk-theme={themeAttr} onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className={cx('ssk-dialog', 'ssk-root', className)} data-ssk-theme={themeAttr} role="dialog" aria-modal="true" aria-labelledby="ssk-pair-title">
         <div className="ssk-row">
           <h3 className="ssk-title" id="ssk-pair-title">设备配对</h3>
           <button type="button" className="ssk-btn" data-variant="ghost" aria-label="关闭" onClick={onClose}>✕</button>
