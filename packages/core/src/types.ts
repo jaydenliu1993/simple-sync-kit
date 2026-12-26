@@ -4,7 +4,7 @@
  * Zero Node.js or platform-specific dependencies.
  */
 
-export const SIMPLE_SYNC_KIT_VERSION = '1.0.4';
+export const SIMPLE_SYNC_KIT_VERSION = '1.0.5';
 export const SIMPLE_SYNC_LAYOUT_VERSION = 2;
 export const SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 export const SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -196,7 +196,7 @@ export interface ISyncStorageAdapter {
   putFile(relPath: string, data: Uint8Array, contentType?: string): Promise<{ etag?: string } | void>;
   deleteFile(relPath: string): Promise<void>;
   /** Optional safe empty-directory removal used to tidy superseded migration directories. */
-  deleteDir?(relDir: string): Promise<void>;
+  deleteDir?(relDir: string, options?: { verifiedNoFiles?: boolean }): Promise<void>;
   moveFile?(fromRelPath: string, toRelPath: string): Promise<boolean>;
   listFiles?(relDir?: string): Promise<StorageListEntry[]>;
 }

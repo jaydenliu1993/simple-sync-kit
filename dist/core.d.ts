@@ -3,7 +3,7 @@
  * Shared across @simple-sync-kit/core, node, worker, react-headless, and react-ui.
  * Zero Node.js or platform-specific dependencies.
  */
-declare const SIMPLE_SYNC_KIT_VERSION = "1.0.4";
+declare const SIMPLE_SYNC_KIT_VERSION = "1.0.5";
 declare const SIMPLE_SYNC_LAYOUT_VERSION = 2;
 declare const SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 declare const SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -114,7 +114,9 @@ interface ISyncStorageAdapter {
     } | void>;
     deleteFile(relPath: string): Promise<void>;
     /** Optional safe empty-directory removal used to tidy superseded migration directories. */
-    deleteDir?(relDir: string): Promise<void>;
+    deleteDir?(relDir: string, options?: {
+        verifiedNoFiles?: boolean;
+    }): Promise<void>;
     moveFile?(fromRelPath: string, toRelPath: string): Promise<boolean>;
     listFiles?(relDir?: string): Promise<StorageListEntry[]>;
 }
@@ -601,7 +603,9 @@ declare class WebDavAdapter implements ISyncStorageAdapter {
         etag?: string;
     }>;
     deleteFile(relPath: string): Promise<void>;
-    deleteDir(relDir: string): Promise<void>;
+    deleteDir(relDir: string, options?: {
+        verifiedNoFiles?: boolean;
+    }): Promise<void>;
     moveFile(fromRelPath: string, toRelPath: string): Promise<boolean>;
     listFiles(relDir?: string): Promise<StorageListEntry[]>;
 }
@@ -744,7 +748,9 @@ declare class MemoryStorageAdapter implements ISyncStorageAdapter {
         etag?: string;
     }>;
     deleteFile(relPath: string): Promise<void>;
-    deleteDir(relDir: string): Promise<void>;
+    deleteDir(relDir: string, options?: {
+        verifiedNoFiles?: boolean;
+    }): Promise<void>;
     moveFile(fromRelPath: string, toRelPath: string): Promise<boolean>;
     listFiles(relDir?: string): Promise<StorageListEntry[]>;
     hasFile(relPath: string): boolean;
@@ -898,6 +904,13 @@ declare class SimpleSyncMigrator {
     private pruneEmptyDirTree;
     private writeNewLayoutIndex;
     private bumpLegacyJiankangManifest;
+    /**
+     * One-shot self-healing tidy after migration is already finalized:
+     * cleans any stale `migration_checkpoint.json` (from concurrent device runs) and any empty transitional
+     * alias directory shell (e.g. `SimpleWell/jiankang/` left behind if a prior WebDAV cleanup hit rate limits).
+     * Cached via `tidy_v2_rename:<targetId>:<appId>` so steady-state syncs incur 0 extra HTTP requests.
+     */
+    private tidyLeftoverMigrationArtifacts;
     private sweepGracePeriod;
     cleanupMigratedLegacyFiles(adapter: ISyncStorageAdapter, rawAppId: string, options?: CleanupOptions): Promise<CleanupResult>;
 }

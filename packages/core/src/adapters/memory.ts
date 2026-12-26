@@ -220,12 +220,18 @@ export class MemoryStorageAdapter implements ISyncStorageAdapter {
     this.files.delete(clean);
   }
 
-  async deleteDir(relDir: string): Promise<void> {
+  async deleteDir(relDir: string, options?: { verifiedNoFiles?: boolean }): Promise<void> {
     const dir = normalizeRelPath(relDir);
     if (!dir) return;
     const prefix = `${dir}/`;
     for (const f of this.files.keys()) {
       if (f.startsWith(prefix)) return;
+    }
+    if (options?.verifiedNoFiles) {
+      for (const d of [...this.dirs]) {
+        if (d === dir || d.startsWith(prefix)) this.dirs.delete(d);
+      }
+      return;
     }
     for (const d of this.dirs) {
       if (d !== dir && d.startsWith(prefix)) return;

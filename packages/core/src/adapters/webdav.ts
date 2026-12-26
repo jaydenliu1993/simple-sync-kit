@@ -319,15 +319,20 @@ export class WebDavAdapter implements ISyncStorageAdapter {
     }
   }
 
-  async deleteDir(relDir: string): Promise<void> {
+  async deleteDir(relDir: string, options?: { verifiedNoFiles?: boolean }): Promise<void> {
     const dir = normalizeRelPath(relDir);
     if (!dir) return;
-    // RFC 4918 DELETE on a collection is recursive, so guard strictly with an empty check first.
-    const entries = await this.listFiles(dir);
-    if (entries.length > 0) return;
+    // RFC 4918 DELETE on a collection is recursive, so require either an explicit empty check or caller-verified 0 files.
+    if (!options?.verifiedNoFiles) {
+      const entries = await this.listFiles(dir);
+      if (entries.length > 0) return;
+    }
     const resp = await this.req(dir, 'DELETE', {}, undefined, true);
     if (resp.ok || resp.status === 404 || resp.status === 405 || resp.status === 409) {
       this.knownDirs.delete(dir);
+      for (const known of [...this.knownDirs]) {
+        if (known.startsWith(`${dir}/`)) this.knownDirs.delete(known);
+      }
       return;
     }
     throw await formatHttpStorageError(resp, '删除空目录', this.name);

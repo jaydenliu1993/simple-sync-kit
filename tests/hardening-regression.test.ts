@@ -658,4 +658,49 @@ describe('Hardening rules merged from jianzhang-ledger & production incident aud
     // Stray root file untouched
     expect(cloud.hasFile('members_auth.jzauth.json')).toBe(true);
   });
+
+  it('12. Post-migration self-healing tidy removes leftover stale checkpoint and nested empty jiankang/ shell on WebDAV cleanly', async () => {
+    const cloud = new MemoryStorageAdapter('nutstore-dav', { supportsMove: true, targetType: 'webdav' });
+    // Already migrated v2 manifest, but with leftover stale checkpoint + 3-level empty SimpleWell/jiankang/ tree
+    cloud.seedJson('SimpleWell/manifest.json', {
+      schema: 'simple_sync_manifest_v2',
+      app_id: 'SimpleWell',
+      app_name: 'SimpleWell',
+      app_version: '1.4.2',
+      layout_version: 2,
+      protocol_version: 2,
+      min_compatible_client_protocol: 2,
+      privacy_mode: 'plain_vault_enc_auth',
+      last_device_id: 'win_01',
+      updated_at: '2026-12-26T10:08:38Z',
+    });
+    cloud.seedJson('SimpleWell/index/migration_checkpoint.json', {
+      schema: 'simple_sync_migration_checkpoint_v1',
+      app_id: 'SimpleWell',
+      from_layout: 'v2_rename',
+    });
+    await cloud.ensureDir('SimpleWell/jiankang/vaults/member_1/visits/2026/invoices');
+
+    class SimpleWellDelegate extends HarnessDelegate {
+      override readonly appId = 'SimpleWell';
+      override readonly appName = 'SimpleWell';
+      override readonly appVersion = '1.4.2';
+    }
+    const desktop = new SimpleWellDelegate('win_01', 'liuzhe', [
+      { username: 'liuzhe', password_hash: 'h2', auth_updated_at: '2026-12-26T10:00:00Z' },
+    ]);
+    const deleteDirSpy = vi.spyOn(cloud, 'deleteDir');
+
+    const migrator = new SimpleSyncMigrator();
+    await migrator.ensureMigratedOrSweep({ adapter: cloud, delegate: desktop, appId: 'SimpleWell' });
+
+    expect(cloud.hasFile('SimpleWell/index/migration_checkpoint.json')).toBe(false);
+    expect([...cloud.dirs].some((d) => d.startsWith('SimpleWell/jiankang'))).toBe(false);
+    expect(deleteDirSpy).toHaveBeenCalledWith('SimpleWell/jiankang', { verifiedNoFiles: true });
+
+    // Second run must be a 0-request no-op for tidy
+    deleteDirSpy.mockClear();
+    await migrator.ensureMigratedOrSweep({ adapter: cloud, delegate: desktop, appId: 'SimpleWell' });
+    expect(deleteDirSpy).not.toHaveBeenCalled();
+  });
 });

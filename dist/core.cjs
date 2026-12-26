@@ -3,7 +3,7 @@
 var pako = require('pako');
 
 // packages/core/src/types.ts
-var SIMPLE_SYNC_KIT_VERSION = "1.0.4";
+var SIMPLE_SYNC_KIT_VERSION = "1.0.5";
 var SIMPLE_SYNC_LAYOUT_VERSION = 2;
 var SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 var SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -1184,14 +1184,19 @@ var WebDavAdapter = class {
       throw await formatHttpStorageError(resp, "\u5220\u9664\u6587\u4EF6", this.name);
     }
   }
-  async deleteDir(relDir) {
+  async deleteDir(relDir, options) {
     const dir = normalizeRelPath(relDir);
     if (!dir) return;
-    const entries = await this.listFiles(dir);
-    if (entries.length > 0) return;
+    if (!options?.verifiedNoFiles) {
+      const entries = await this.listFiles(dir);
+      if (entries.length > 0) return;
+    }
     const resp = await this.req(dir, "DELETE", {}, void 0, true);
     if (resp.ok || resp.status === 404 || resp.status === 405 || resp.status === 409) {
       this.knownDirs.delete(dir);
+      for (const known of [...this.knownDirs]) {
+        if (known.startsWith(`${dir}/`)) this.knownDirs.delete(known);
+      }
       return;
     }
     throw await formatHttpStorageError(resp, "\u5220\u9664\u7A7A\u76EE\u5F55", this.name);
@@ -2085,12 +2090,18 @@ var MemoryStorageAdapter = class {
     this.checkFault("delete", clean);
     this.files.delete(clean);
   }
-  async deleteDir(relDir) {
+  async deleteDir(relDir, options) {
     const dir = normalizeRelPath(relDir);
     if (!dir) return;
     const prefix = `${dir}/`;
     for (const f of this.files.keys()) {
       if (f.startsWith(prefix)) return;
+    }
+    if (options?.verifiedNoFiles) {
+      for (const d of [...this.dirs]) {
+        if (d === dir || d.startsWith(prefix)) this.dirs.delete(d);
+      }
+      return;
     }
     for (const d of this.dirs) {
       if (d !== dir && d.startsWith(prefix)) return;
@@ -3145,10 +3156,12 @@ var SimpleSyncMigrator = class {
       privacyMode: params.privacyMode ?? "plain_vault_enc_auth"
     });
     if (detection.migrated && detection.manifest) {
-      return this.sweepGracePeriod(
-        ctx(detection.manifest.migration?.from_layout ?? "none", detection.manifest.migration?.legacy_source_prefix ?? ""),
-        detection.manifest
+      const migratedCtx = ctx(
+        detection.manifest.migration?.from_layout ?? "none",
+        detection.manifest.migration?.legacy_source_prefix ?? ""
       );
+      await this.tidyLeftoverMigrationArtifacts(migratedCtx);
+      return this.sweepGracePeriod(migratedCtx, detection.manifest);
     }
     if (detection.kind === "none") {
       return {
@@ -3758,10 +3771,12 @@ var SimpleSyncMigrator = class {
     }
   }
   async pruneEmptyDirTree(adapter, rootDir) {
-    if (!adapter.deleteDir) return;
+    if (!adapter.deleteDir) return false;
     const cleanRoot = normalizeRelPath(rootDir);
-    if (!cleanRoot) return;
+    if (!cleanRoot) return false;
     const dirsToPrune = [cleanRoot];
+    let foundAnyFile = false;
+    let listedSuccessfully = false;
     if (adapter.listFiles) {
       const queue = [cleanRoot];
       const visited = /* @__PURE__ */ new Set([cleanRoot]);
@@ -3770,12 +3785,16 @@ var SimpleSyncMigrator = class {
         let entries;
         try {
           entries = await adapter.listFiles(cur);
+          listedSuccessfully = true;
         } catch (e) {
           if (isPropagatedError(e)) throw e;
           continue;
         }
         for (const ent of entries) {
-          if (!ent.isDir) continue;
+          if (!ent.isDir) {
+            foundAnyFile = true;
+            continue;
+          }
           const p = normalizeRelPath(ent.path);
           if (p && !visited.has(p)) {
             visited.add(p);
@@ -3783,6 +3802,14 @@ var SimpleSyncMigrator = class {
             queue.push(p);
           }
         }
+      }
+    }
+    if (listedSuccessfully && !foundAnyFile && adapter.targetType === "webdav") {
+      try {
+        await adapter.deleteDir(cleanRoot, { verifiedNoFiles: true });
+        return true;
+      } catch (e) {
+        if (isPropagatedError(e)) throw e;
       }
     }
     dirsToPrune.sort((a, b) => b.split("/").length - a.split("/").length || b.length - a.length);
@@ -3793,6 +3820,7 @@ var SimpleSyncMigrator = class {
         if (isPropagatedError(e)) throw e;
       }
     }
+    return !foundAnyFile;
   }
   async writeNewLayoutIndex(ctx, attachments, extraShards = [], extraShardHashes = {}) {
     const { adapter, delegate, paths, appId, now } = ctx;
@@ -3835,6 +3863,39 @@ var SimpleSyncMigrator = class {
       ...legacy,
       min_compatible_client_protocol: LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL
     });
+  }
+  /**
+   * One-shot self-healing tidy after migration is already finalized:
+   * cleans any stale `migration_checkpoint.json` (from concurrent device runs) and any empty transitional
+   * alias directory shell (e.g. `SimpleWell/jiankang/` left behind if a prior WebDAV cleanup hit rate limits).
+   * Cached via `tidy_v2_rename:<targetId>:<appId>` so steady-state syncs incur 0 extra HTTP requests.
+   */
+  async tidyLeftoverMigrationArtifacts(ctx) {
+    const { adapter, delegate, paths, appId } = ctx;
+    const tidyKey = `tidy_v2_rename:${adapter.targetId}:${appId}`;
+    if (await delegate.getSyncState(tidyKey) === "done") return;
+    try {
+      const cp = await adapter.getFile(paths.migrationCheckpoint);
+      if (cp) {
+        await adapter.deleteFile(paths.migrationCheckpoint);
+      }
+      let allAliasesClean = true;
+      for (const alias of legacyV2AliasPrefixes(appId)) {
+        if (!adapter.listFiles || !adapter.deleteDir) continue;
+        const top = await adapter.listFiles(alias.prefix);
+        if (top.length > 0) {
+          const pruned = await this.pruneEmptyDirTree(adapter, alias.prefix);
+          if (!pruned) allAliasesClean = false;
+        } else {
+          await adapter.deleteDir(alias.prefix).catch(() => void 0);
+        }
+      }
+      if (allAliasesClean) {
+        await delegate.setSyncState(tidyKey, "done");
+      }
+    } catch (e) {
+      if (!isPropagatedError(e)) return;
+    }
   }
   // ============================================================
   // Phase 3 - grace period sweep

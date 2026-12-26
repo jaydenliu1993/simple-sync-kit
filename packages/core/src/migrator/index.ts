@@ -352,10 +352,12 @@ export class SimpleSyncMigrator {
     });
 
     if (detection.migrated && detection.manifest) {
-      return this.sweepGracePeriod(
-        ctx(detection.manifest.migration?.from_layout ?? 'none', detection.manifest.migration?.legacy_source_prefix ?? ''),
-        detection.manifest,
+      const migratedCtx = ctx(
+        detection.manifest.migration?.from_layout ?? 'none',
+        detection.manifest.migration?.legacy_source_prefix ?? '',
       );
+      await this.tidyLeftoverMigrationArtifacts(migratedCtx);
+      return this.sweepGracePeriod(migratedCtx, detection.manifest);
     }
     if (detection.kind === 'none') {
       return {
@@ -1090,11 +1092,13 @@ export class SimpleSyncMigrator {
     }
   }
 
-  private async pruneEmptyDirTree(adapter: ISyncStorageAdapter, rootDir: string): Promise<void> {
-    if (!adapter.deleteDir) return;
+  private async pruneEmptyDirTree(adapter: ISyncStorageAdapter, rootDir: string): Promise<boolean> {
+    if (!adapter.deleteDir) return false;
     const cleanRoot = normalizeRelPath(rootDir);
-    if (!cleanRoot) return;
+    if (!cleanRoot) return false;
     const dirsToPrune: string[] = [cleanRoot];
+    let foundAnyFile = false;
+    let listedSuccessfully = false;
     if (adapter.listFiles) {
       const queue = [cleanRoot];
       const visited = new Set<string>([cleanRoot]);
@@ -1103,12 +1107,16 @@ export class SimpleSyncMigrator {
         let entries;
         try {
           entries = await adapter.listFiles(cur);
+          listedSuccessfully = true;
         } catch (e) {
           if (isPropagatedError(e)) throw e;
           continue;
         }
         for (const ent of entries) {
-          if (!ent.isDir) continue;
+          if (!ent.isDir) {
+            foundAnyFile = true;
+            continue;
+          }
           const p = normalizeRelPath(ent.path);
           if (p && !visited.has(p)) {
             visited.add(p);
@@ -1118,7 +1126,19 @@ export class SimpleSyncMigrator {
         }
       }
     }
-    // Remove deepest directories first so parents become empty cleanly.
+
+    // On WebDAV, deleting dozens of empty nested folders one-by-one can trigger rate limits (e.g. Nutstore 429/503).
+    // Once full traversal confirms 0 files remain anywhere inside `cleanRoot`, issue a single atomic collection DELETE.
+    if (listedSuccessfully && !foundAnyFile && adapter.targetType === 'webdav') {
+      try {
+        await adapter.deleteDir(cleanRoot, { verifiedNoFiles: true });
+        return true;
+      } catch (e) {
+        if (isPropagatedError(e)) throw e;
+      }
+    }
+
+    // Remove deepest directories first so parents become empty cleanly (local FS / fallback).
     dirsToPrune.sort((a, b) => b.split('/').length - a.split('/').length || b.length - a.length);
     for (const dir of dirsToPrune) {
       try {
@@ -1127,6 +1147,7 @@ export class SimpleSyncMigrator {
         if (isPropagatedError(e)) throw e;
       }
     }
+    return !foundAnyFile;
   }
 
   private async writeNewLayoutIndex(
@@ -1179,6 +1200,42 @@ export class SimpleSyncMigrator {
       ...legacy,
       min_compatible_client_protocol: LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL,
     });
+  }
+
+  /**
+   * One-shot self-healing tidy after migration is already finalized:
+   * cleans any stale `migration_checkpoint.json` (from concurrent device runs) and any empty transitional
+   * alias directory shell (e.g. `SimpleWell/jiankang/` left behind if a prior WebDAV cleanup hit rate limits).
+   * Cached via `tidy_v2_rename:<targetId>:<appId>` so steady-state syncs incur 0 extra HTTP requests.
+   */
+  private async tidyLeftoverMigrationArtifacts(ctx: MigrationCtx): Promise<void> {
+    const { adapter, delegate, paths, appId } = ctx;
+    const tidyKey = `tidy_v2_rename:${adapter.targetId}:${appId}`;
+    if ((await delegate.getSyncState(tidyKey)) === 'done') return;
+
+    try {
+      const cp = await adapter.getFile(paths.migrationCheckpoint);
+      if (cp) {
+        await adapter.deleteFile(paths.migrationCheckpoint);
+      }
+      let allAliasesClean = true;
+      for (const alias of legacyV2AliasPrefixes(appId)) {
+        if (!adapter.listFiles || !adapter.deleteDir) continue;
+        const top = await adapter.listFiles(alias.prefix);
+        if (top.length > 0) {
+          const pruned = await this.pruneEmptyDirTree(adapter, alias.prefix);
+          if (!pruned) allAliasesClean = false;
+        } else {
+          await adapter.deleteDir(alias.prefix).catch(() => undefined);
+        }
+      }
+      if (allAliasesClean) {
+        await delegate.setSyncState(tidyKey, 'done');
+      }
+    } catch (e) {
+      // Never fail a healthy sync over best-effort cleanup; retry next round on transient/rate-limit errors.
+      if (!isPropagatedError(e)) return;
+    }
   }
 
   // ============================================================
