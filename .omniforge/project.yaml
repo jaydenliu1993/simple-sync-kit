@@ -40,7 +40,9 @@ ownership_zones:
     readonly_for_workers: true
 verification_gates:
   local_fast:
+    - npm run typecheck
     - npm run build
+    - npm run verify:dist
     - npm test
   interop_matrix:
     - npm test
@@ -90,8 +92,9 @@ models:
     mode: auto
     timeout_seconds: 180
 github_ci:
-  enabled: false
+  enabled: true
   repo: jaydenliu1993/simple-sync-kit
   poll_interval_seconds: 30
   timeout_minutes: 25
-  workflows: {}
+  workflows:
+    ci: .github/workflows/ci.yml
