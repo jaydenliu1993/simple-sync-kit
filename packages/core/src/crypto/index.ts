@@ -422,12 +422,36 @@ export function isLegacyJianzhangShardEnvelope(value: unknown): value is LegacyJ
 
 type LegacyShardMeta = Omit<LegacyJianzhangShardEnvelope, 'iv' | 'data' | 'format'>;
 
-/** AAD binding a v4 shard ciphertext to its identifying metadata. */
+/** AAD binding a v4 shard ciphertext to its identifying metadata (SDK pipe-delimited variant). */
 export function buildLegacyJianzhangShardAad(
   meta: Pick<LegacyJianzhangShardEnvelope, 'ledger_uuid' | 'device_id' | 'scope' | 'owner_username' | 'content_hash'>,
 ): Uint8Array {
   return enc.encode(
     ['jianzhang_e2ee_shard_v4', meta.ledger_uuid, meta.device_id, meta.scope, meta.owner_username, meta.content_hash].join('|'),
+  );
+}
+
+/** Canonical production SimpleLedger v1.3–v1.4 JSON-array AAD binding outer headers & key_envelopes keys. */
+export function buildLegacyJianzhangShardJsonAad(
+  header: Pick<
+    LegacyJianzhangShardEnvelope,
+    'format' | 'ledger_uuid' | 'scope' | 'owner_username' | 'sharing_updated_at' | 'ledger_updated_at' | 'is_archived' | 'key_envelopes'
+  >,
+): Uint8Array {
+  const envKeys = Object.keys(header.key_envelopes || {})
+    .map((k) => k.trim().toLowerCase())
+    .sort();
+  return enc.encode(
+    JSON.stringify([
+      header.format,
+      String(header.ledger_uuid || '').trim(),
+      header.scope,
+      String(header.owner_username || '').trim().toLowerCase(),
+      String(header.sharing_updated_at || ''),
+      String(header.ledger_updated_at || ''),
+      header.is_archived ? 1 : 0,
+      envKeys,
+    ]),
   );
 }
 
@@ -447,6 +471,14 @@ export async function decryptLegacyJianzhangShard<T = unknown>(
   rawKeyBytes: Uint8Array,
 ): Promise<T> {
   if (!isLegacyJianzhangShardEnvelope(envelope)) throw new Error('simple-sync-kit: not a legacy Jianzhang shard envelope');
-  const aad = envelope.format === 'jianzhang_e2ee_shard_v4' ? buildLegacyJianzhangShardAad(envelope) : undefined;
-  return decryptJsonWithKey<T>({ v: 1, alg: 'AES-256-GCM', iv: envelope.iv, ct: envelope.data }, rawKeyBytes, aad);
+  const cipherEnv: AesGcmEnvelope = { v: 1, alg: 'AES-256-GCM', iv: envelope.iv, ct: envelope.data };
+  if (envelope.format !== 'jianzhang_e2ee_shard_v4') {
+    return decryptJsonWithKey<T>(cipherEnv, rawKeyBytes);
+  }
+  // Support BOTH canonical production SimpleLedger v1.3-v1.4 JSON-array AAD and SDK pipe-delimited AAD
+  try {
+    return await decryptJsonWithKey<T>(cipherEnv, rawKeyBytes, buildLegacyJianzhangShardJsonAad(envelope));
+  } catch {
+    return decryptJsonWithKey<T>(cipherEnv, rawKeyBytes, buildLegacyJianzhangShardAad(envelope));
+  }
 }

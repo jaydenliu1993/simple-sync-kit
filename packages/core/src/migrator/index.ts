@@ -934,16 +934,27 @@ export class SimpleSyncMigrator {
     if (isLegacyJianzhangShardEnvelope(raw)) {
       const env = raw as LegacyJianzhangShardEnvelope;
       if (!keys) throw this.needUnlock(path);
-      const username = delegate.getCurrentUsername();
+      const username = delegate.getCurrentUsername()?.trim().toLowerCase() || '';
       try {
         if (env.scope === 'shared') {
-          const wrapped = username ? env.key_envelopes?.[username] : undefined;
+          let wrapped: string | undefined;
+          if (username && env.key_envelopes) {
+            wrapped = env.key_envelopes[username];
+            if (!wrapped) {
+              for (const [k, v] of Object.entries(env.key_envelopes)) {
+                if (k.trim().toLowerCase() === username) {
+                  wrapped = v;
+                  break;
+                }
+              }
+            }
+          }
           if (!wrapped || !keys.privateKey) return { skip: true };
           const sharedKeyB64 = await unwrapKeyWithRsaPrivate(wrapped, keys.privateKey);
           const payload = await decryptLegacyJianzhangShard(env, base64ToBytes(sharedKeyB64));
           return { skip: false, payload, sharedKeyB64 };
         }
-        if (username && env.owner_username && env.owner_username !== username) return { skip: true };
+        if (username && env.owner_username && env.owner_username.trim().toLowerCase() !== username) return { skip: true };
         const payload = await decryptLegacyJianzhangShard(env, base64ToBytes(keys.umkB64));
         return { skip: false, payload };
       } catch {

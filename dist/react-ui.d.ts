@@ -6,7 +6,7 @@ import { ReactNode } from 'react';
  * Shared across @simple-sync-kit/core, node, worker, react-headless, and react-ui.
  * Zero Node.js or platform-specific dependencies.
  */
-declare const SIMPLE_SYNC_KIT_VERSION = "1.1.0";
+declare const SIMPLE_SYNC_KIT_VERSION = "1.1.1";
 type SyncTargetType = 'webdav' | 's3' | 'server_api' | 'local_dir';
 type SyncTargetProvider = 'jianguoyun' | 'alist' | '123pan' | 'pikpak' | 'teracloud' | 'koofr' | 'pcloud' | 'box' | 'yandex' | 'nextcloud' | 'nas' | 'baidu' | 'quark' | 'onedrive' | 'icloud' | 'gdrive' | 'dropbox' | 'r2' | 'oss' | 'cos' | 'minio' | 's3' | 'custom';
 type SyncDirection = 'bidirectional' | 'push_only' | 'pull_only';

@@ -4,7 +4,7 @@
  * Zero Node.js or platform-specific dependencies.
  */
 
-export const SIMPLE_SYNC_KIT_VERSION = '1.1.0';
+export const SIMPLE_SYNC_KIT_VERSION = '1.1.1';
 export const SIMPLE_SYNC_LAYOUT_VERSION = 2;
 export const SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 export const SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;

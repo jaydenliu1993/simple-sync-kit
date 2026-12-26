@@ -1,7 +1,7 @@
 import { deflateRaw, inflateRaw, inflate } from 'pako';
 
 // packages/core/src/types.ts
-var SIMPLE_SYNC_KIT_VERSION = "1.1.0";
+var SIMPLE_SYNC_KIT_VERSION = "1.1.1";
 var SIMPLE_SYNC_LAYOUT_VERSION = 2;
 var SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 var SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -507,6 +507,21 @@ function buildLegacyJianzhangShardAad(meta) {
     ["jianzhang_e2ee_shard_v4", meta.ledger_uuid, meta.device_id, meta.scope, meta.owner_username, meta.content_hash].join("|")
   );
 }
+function buildLegacyJianzhangShardJsonAad(header) {
+  const envKeys = Object.keys(header.key_envelopes || {}).map((k) => k.trim().toLowerCase()).sort();
+  return enc.encode(
+    JSON.stringify([
+      header.format,
+      String(header.ledger_uuid || "").trim(),
+      header.scope,
+      String(header.owner_username || "").trim().toLowerCase(),
+      String(header.sharing_updated_at || ""),
+      String(header.ledger_updated_at || ""),
+      header.is_archived ? 1 : 0,
+      envKeys
+    ])
+  );
+}
 async function encryptLegacyJianzhangShard(payload, rawKeyBytes, meta, format = "jianzhang_e2ee_shard_v4") {
   const aad = format === "jianzhang_e2ee_shard_v4" ? buildLegacyJianzhangShardAad(meta) : void 0;
   const env = await encryptJsonWithKey(payload, rawKeyBytes, aad);
@@ -514,8 +529,15 @@ async function encryptLegacyJianzhangShard(payload, rawKeyBytes, meta, format = 
 }
 async function decryptLegacyJianzhangShard(envelope, rawKeyBytes) {
   if (!isLegacyJianzhangShardEnvelope(envelope)) throw new Error("simple-sync-kit: not a legacy Jianzhang shard envelope");
-  const aad = envelope.format === "jianzhang_e2ee_shard_v4" ? buildLegacyJianzhangShardAad(envelope) : void 0;
-  return decryptJsonWithKey({ iv: envelope.iv, ct: envelope.data }, rawKeyBytes, aad);
+  const cipherEnv = { v: 1, alg: "AES-256-GCM", iv: envelope.iv, ct: envelope.data };
+  if (envelope.format !== "jianzhang_e2ee_shard_v4") {
+    return decryptJsonWithKey(cipherEnv, rawKeyBytes);
+  }
+  try {
+    return await decryptJsonWithKey(cipherEnv, rawKeyBytes, buildLegacyJianzhangShardJsonAad(envelope));
+  } catch {
+    return decryptJsonWithKey(cipherEnv, rawKeyBytes, buildLegacyJianzhangShardAad(envelope));
+  }
 }
 var PAIRING_PREFIX = "SMPCFG1:";
 var PAIRING_MULTIPART_PREFIX = "SMPCFG1P:";
@@ -3647,16 +3669,27 @@ var SimpleSyncMigrator = class {
     if (isLegacyJianzhangShardEnvelope(raw)) {
       const env = raw;
       if (!keys) throw this.needUnlock(path);
-      const username = delegate.getCurrentUsername();
+      const username = delegate.getCurrentUsername()?.trim().toLowerCase() || "";
       try {
         if (env.scope === "shared") {
-          const wrapped = username ? env.key_envelopes?.[username] : void 0;
+          let wrapped;
+          if (username && env.key_envelopes) {
+            wrapped = env.key_envelopes[username];
+            if (!wrapped) {
+              for (const [k, v] of Object.entries(env.key_envelopes)) {
+                if (k.trim().toLowerCase() === username) {
+                  wrapped = v;
+                  break;
+                }
+              }
+            }
+          }
           if (!wrapped || !keys.privateKey) return { skip: true };
           const sharedKeyB64 = await unwrapKeyWithRsaPrivate(wrapped, keys.privateKey);
           const payload2 = await decryptLegacyJianzhangShard(env, base64ToBytes(sharedKeyB64));
           return { skip: false, payload: payload2, sharedKeyB64 };
         }
-        if (username && env.owner_username && env.owner_username !== username) return { skip: true };
+        if (username && env.owner_username && env.owner_username.trim().toLowerCase() !== username) return { skip: true };
         const payload = await decryptLegacyJianzhangShard(env, base64ToBytes(keys.umkB64));
         return { skip: false, payload };
       } catch {
@@ -4886,4 +4919,4 @@ var SyncScheduler = class {
   }
 };
 
-export { CHUNK_MAGIC_LEGACY_JIANKANG, CHUNK_MAGIC_V2, CHUNK_SIZE_BYTES, DEFAULT_GRACE_PERIOD_DAYS, DEFAULT_KDF_ITERATIONS, DEFAULT_SYNC_POLICY, LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL, LEGACY_JIANKANG_PATHS, LEGACY_JIANZHANG_PATHS, MemoryStorageAdapter, PAIRING_MAX_SINGLE, PAIRING_MULTIPART_PREFIX, PAIRING_PIN_ITERATIONS, PAIRING_PREFIX, PAIRING_SLICE_SIZE, PAIRING_URL_FRAGMENT, REGISTRY_PATH, S3CompatibleAdapter, SERVER_API_CHUNK_SIZE, SIMPLE_SYNC_KIT_VERSION, SIMPLE_SYNC_LAYOUT_VERSION, SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL, SIMPLE_SYNC_PROTOCOL_VERSION, SYNC_TARGET_PRESETS, ServerApiAdapter, SimpleSyncEngine, SimpleSyncMigrator, SyncError, SyncScheduler, WebDavAdapter, applyDecodedPairingTargets, assembleMultipartQrChunks, attachBrowserLifecycleFlush, base64ToBytes, buildAndroidAppIntentUrl, buildAppSyncPaths, buildLegacyJianzhangShardAad, buildTargetFromPreset, bytesToBase64, bytesToBase64Url, canonicalAuthSnapshotHash, cleanupMigratedLegacyFiles, crc16, createCoreStorageAdapter, createUserKeyBundle, decodePairingToken, decryptBytesAesGcm, decryptChunkedBinary, decryptJsonWithKey, decryptLegacyJianzhangShard, deriveKeyBytesFromPassword, detectLegacyLayout, encodePairingConfig, encodeUrlPathSegments, encryptBytesAesGcm, encryptChunkedBinary, encryptJsonWithKey, encryptLegacyJianzhangShard, ensureMigratedOrSweep, extractQrConfigToken, fetchWithRateLimitRetry, filterPresetsByPlatform, findSyncTargetPreset, formatEffectiveSyncDir, formatHttpStorageError, generateUuid, getSyncPresetGroupLabel, getSyncProviderLabel, getSyncTargetTypeLabel, hashPassword, importAesKeyFromRaw, isChunkedEncryptedBinary, isLegacyJianzhangShardEnvelope, isLegacyPasswordHash, isLocalDirSupportedOnPlatform, isPinProtectedPairingToken, isTargetConfigured, legacyJianzhangMobileHash, nextMonotonicTimestamp, normalizeAppId, normalizeRelPath, normalizeTargetEndpoint, normalizeTargetRootForApp, normalizeWebDavBaseUrl, parseMultipartQrChunk, parsePropfind, randomBase64, randomBytes, readAuthWithLegacyFallback, resolveActiveSyncTargets, resolveBrowserWebDavUrl, rewrapUmkWithNewPassword, sanitizeErrorBody, sanitizePathSegment, sha256Hex, signSigV4, summarizeSyncStatus, toNetworkError, unlockUserKeyBundle, unwrapKeyWithRsaPrivate, utf8ToBase64, verifyPassword, wrapKeyWithRsaPublic, wrapQrChunkAsUniversalUrl };
+export { CHUNK_MAGIC_LEGACY_JIANKANG, CHUNK_MAGIC_V2, CHUNK_SIZE_BYTES, DEFAULT_GRACE_PERIOD_DAYS, DEFAULT_KDF_ITERATIONS, DEFAULT_SYNC_POLICY, LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL, LEGACY_JIANKANG_PATHS, LEGACY_JIANZHANG_PATHS, MemoryStorageAdapter, PAIRING_MAX_SINGLE, PAIRING_MULTIPART_PREFIX, PAIRING_PIN_ITERATIONS, PAIRING_PREFIX, PAIRING_SLICE_SIZE, PAIRING_URL_FRAGMENT, REGISTRY_PATH, S3CompatibleAdapter, SERVER_API_CHUNK_SIZE, SIMPLE_SYNC_KIT_VERSION, SIMPLE_SYNC_LAYOUT_VERSION, SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL, SIMPLE_SYNC_PROTOCOL_VERSION, SYNC_TARGET_PRESETS, ServerApiAdapter, SimpleSyncEngine, SimpleSyncMigrator, SyncError, SyncScheduler, WebDavAdapter, applyDecodedPairingTargets, assembleMultipartQrChunks, attachBrowserLifecycleFlush, base64ToBytes, buildAndroidAppIntentUrl, buildAppSyncPaths, buildLegacyJianzhangShardAad, buildLegacyJianzhangShardJsonAad, buildTargetFromPreset, bytesToBase64, bytesToBase64Url, canonicalAuthSnapshotHash, cleanupMigratedLegacyFiles, crc16, createCoreStorageAdapter, createUserKeyBundle, decodePairingToken, decryptBytesAesGcm, decryptChunkedBinary, decryptJsonWithKey, decryptLegacyJianzhangShard, deriveKeyBytesFromPassword, detectLegacyLayout, encodePairingConfig, encodeUrlPathSegments, encryptBytesAesGcm, encryptChunkedBinary, encryptJsonWithKey, encryptLegacyJianzhangShard, ensureMigratedOrSweep, extractQrConfigToken, fetchWithRateLimitRetry, filterPresetsByPlatform, findSyncTargetPreset, formatEffectiveSyncDir, formatHttpStorageError, generateUuid, getSyncPresetGroupLabel, getSyncProviderLabel, getSyncTargetTypeLabel, hashPassword, importAesKeyFromRaw, isChunkedEncryptedBinary, isLegacyJianzhangShardEnvelope, isLegacyPasswordHash, isLocalDirSupportedOnPlatform, isPinProtectedPairingToken, isTargetConfigured, legacyJianzhangMobileHash, nextMonotonicTimestamp, normalizeAppId, normalizeRelPath, normalizeTargetEndpoint, normalizeTargetRootForApp, normalizeWebDavBaseUrl, parseMultipartQrChunk, parsePropfind, randomBase64, randomBytes, readAuthWithLegacyFallback, resolveActiveSyncTargets, resolveBrowserWebDavUrl, rewrapUmkWithNewPassword, sanitizeErrorBody, sanitizePathSegment, sha256Hex, signSigV4, summarizeSyncStatus, toNetworkError, unlockUserKeyBundle, unwrapKeyWithRsaPrivate, utf8ToBase64, verifyPassword, wrapKeyWithRsaPublic, wrapQrChunkAsUniversalUrl };
