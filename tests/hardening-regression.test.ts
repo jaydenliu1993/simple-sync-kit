@@ -7,22 +7,27 @@ import {
   WebDavAdapter,
   buildAppSyncPaths,
   canonicalAuthSnapshotHash,
+  createUserKeyBundle,
   formatEffectiveSyncDir,
   hashPassword,
   isLegacyPasswordHash,
   legacyJianzhangMobileHash,
   normalizeAppId,
   normalizeTargetRootForApp,
+  randomBase64,
   resolveBrowserWebDavUrl,
+  unlockUserKeyBundle,
   verifyPassword,
   type AuthSnapshot,
   type ISyncAppDelegate,
   type RemoteAppManifest,
   type RemoteIndexManifest,
   type RemoteRegistryFile,
+  type RemoteScopeEnvelopeHeader,
   type SyncScopeDescriptor,
   type SyncScopeShard,
   type SyncTargetConfig,
+  type UnlockedUserKeys,
 } from '@simple-sync-kit/core';
 
 const enc = new TextEncoder();
@@ -702,5 +707,129 @@ describe('Hardening rules merged from jianzhang-ledger & production incident aud
     deleteDirSpy.mockClear();
     await migrator.ensureMigratedOrSweep({ adapter: cloud, delegate: desktop, appId: 'SimpleWell' });
     expect(deleteDirSpy).not.toHaveBeenCalled();
+  });
+
+  it('13. Supports simple-account-kit v1.1.0 shared RSA-OAEP envelope wrapping, unwrap callback, outer-envelope ACL revocation, and pendingPush transfer flush', async () => {
+    const cloud = new MemoryStorageAdapter('shared-dav', { supportsMove: true });
+    const adminBundle = await createUserKeyBundle('AdminPass#1');
+    const wifeBundle = await createUserKeyBundle('WifePass#1');
+    const adminKeys = await unlockUserKeyBundle('AdminPass#1', adminBundle);
+    const wifeKeys = await unlockUserKeyBundle('WifePass#1', wifeBundle);
+    const sharedBookKey = randomBase64(32);
+
+    let adminPendingPush = true;
+    let pendingCleared = false;
+    const wifeUnwrapped: string[] = [];
+    const wifeMerged: SyncScopeShard[] = [];
+    let wifeRevoked = false;
+
+    const adminDelegate: ISyncAppDelegate = {
+      appId: 'SimpleLedger',
+      appName: 'SimpleLedger',
+      appVersion: '2.0.0',
+      deviceId: 'win_admin',
+      getCurrentUsername: () => 'admin',
+      getUnlockedKeys: () => adminKeys,
+      getSyncState: () => null,
+      setSyncState: () => undefined,
+      exportAuthSnapshot: () => ({ updated_at: '2026-12-26T10:00:00Z', members: [{ username: 'admin' }, { username: 'wife' }] }),
+      mergeAuthSnapshot: () => 0,
+      listSyncScopes: () => [
+        {
+          scopeId: 'book-family-1',
+          name: '家庭账本',
+          visibility: 'shared',
+          ownerUsername: 'admin',
+          sharingUpdatedAt: '2026-12-26 10:00:00.000',
+          sharedKeyB64: sharedBookKey,
+          memberPublicKeys: { admin: adminBundle.public_key, wife: wifeBundle.public_key },
+          pendingPush: adminPendingPush,
+        },
+      ],
+      exportScopeShard: () => ({
+        scope_id: 'book-family-1',
+        device_id: 'win_admin',
+        content_hash: 'h-shared-1',
+        updated_at: '2026-12-26 10:00:00.000',
+        payload: { records: [{ id: 'tx-1', cents: 5000 }] },
+      }),
+      mergeScopeShard: () => 0,
+      clearScopePendingPush: () => {
+        adminPendingPush = false;
+        pendingCleared = true;
+      },
+    };
+
+    const wifeKv = new Map<string, string>();
+    const wifeDelegate: ISyncAppDelegate = {
+      appId: 'SimpleLedger',
+      appName: 'SimpleLedger',
+      appVersion: '2.0.0',
+      deviceId: 'ios_wife',
+      getCurrentUsername: () => 'wife',
+      getUnlockedKeys: () => wifeKeys,
+      getSyncState: (k) => wifeKv.get(k) ?? null,
+      setSyncState: (k, v) => void wifeKv.set(k, v),
+      exportAuthSnapshot: () => ({ updated_at: '2026-12-26T10:00:00Z', members: [{ username: 'admin' }, { username: 'wife' }] }),
+      mergeAuthSnapshot: () => 0,
+      listSyncScopes: () => [],
+      exportScopeShard: () => null,
+      mergeScopeShard: (shard) => {
+        wifeMerged.push(shard);
+        return 1;
+      },
+      onRemoteScopeEnvelope: (header: RemoteScopeEnvelopeHeader) => {
+        if (header.scope === 'private' || !header.key_envelopes?.['wife']) {
+          wifeRevoked = true;
+          return { changed: true, skipDecrypt: true, revokedBookUuid: header.book_uuid };
+        }
+        return { changed: false, skipDecrypt: false };
+      },
+      onScopeSharedKeyUnwrapped: (_scopeId, keyB64) => {
+        wifeUnwrapped.push(keyB64);
+      },
+    };
+
+    const t = mkTarget('dav-e2ee', { privacy_mode: 'full_e2ee', webdav_url: 'https://dav.jianguoyun.com/dav/软件同步/DAV' });
+    const adminEngine = new SimpleSyncEngine({ delegate: adminDelegate, adapterFactory: () => cloud });
+    const wifeEngine = new SimpleSyncEngine({ delegate: wifeDelegate, adapterFactory: () => cloud });
+
+    // 1. Admin pushes full_e2ee shared book -> RSA envelopes attached + pendingPush cleared
+    const rPush = await adminEngine.syncAll([t]);
+    expect(rPush.ok, rPush.results[0]?.message).toBe(true);
+    expect(pendingCleared).toBe(true);
+
+    // 2. Wife pulls -> unwraps sharedBookKey via RSA privateKey, decrypts shard, fires onScopeSharedKeyUnwrapped!
+    const rPull = await wifeEngine.syncAll([t], { phase: 'pull' });
+    expect(rPull.ok, rPull.results[0]?.message).toBe(true);
+    expect(wifeUnwrapped).toEqual([sharedBookKey]);
+    expect(wifeMerged).toHaveLength(1);
+    expect((wifeMerged[0].payload as any).records[0].cents).toBe(5000);
+
+    // 3. Admin revokes wife (switches to private with rotated key) -> wife's pull triggers onRemoteScopeEnvelope & skips decrypt!
+    const rotated = randomBase64(32);
+    adminDelegate.listSyncScopes = () => [
+      {
+        scopeId: 'book-family-1',
+        name: '家庭账本',
+        visibility: 'private',
+        ownerUsername: 'admin',
+        sharingUpdatedAt: '2026-12-26 11:00:00.000',
+        sharedKeyB64: rotated,
+        pendingPush: true,
+      },
+    ];
+    adminDelegate.exportScopeShard = () => ({
+      scope_id: 'book-family-1',
+      device_id: 'win_admin',
+      content_hash: 'h-private-2',
+      updated_at: '2026-12-26 11:00:00.000',
+      payload: { records: [{ id: 'tx-secret', cents: 9999 }] },
+    });
+    expect((await adminEngine.syncAll([t])).ok).toBe(true);
+    const rRevokePull = await wifeEngine.syncAll([t], { phase: 'pull' });
+    expect(rRevokePull.ok).toBe(true);
+    expect(wifeRevoked).toBe(true);
+    expect(wifeMerged).toHaveLength(1); // MUST NOT decrypt the revoked shard!
   });
 });

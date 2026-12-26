@@ -9,6 +9,7 @@ import {
   type ISyncStorageAdapter,
   type RemoteRegistryAppEntry,
   type RemoteRegistryFile,
+  type RemoteScopeEnvelopeHeader,
   type SyncScopeDescriptor,
   type SyncScopeShard,
 } from '../types';
@@ -134,12 +135,17 @@ export interface RemoteShardFile {
   content_hash: string;
   updated_at: string;
   encrypted: boolean;
+  envelope_header?: RemoteScopeEnvelopeHeader;
   payload?: unknown;
   enc?: AesGcmEnvelope;
   meta?: Record<string, unknown>;
 }
 
-export async function encodeShardFile(shard: SyncScopeShard, keyB64: string | null): Promise<Uint8Array> {
+export async function encodeShardFile(
+  shard: SyncScopeShard,
+  keyB64: string | null,
+  envelopeHeader?: RemoteScopeEnvelopeHeader,
+): Promise<Uint8Array> {
   const file: RemoteShardFile = {
     schema: 'simple_sync_shard_v2',
     scope_id: shard.scope_id,
@@ -147,11 +153,18 @@ export async function encodeShardFile(shard: SyncScopeShard, keyB64: string | nu
     content_hash: shard.content_hash,
     updated_at: shard.updated_at,
     encrypted: keyB64 !== null,
+    ...(envelopeHeader ? { envelope_header: envelopeHeader } : {}),
     meta: shard.meta,
   };
   if (keyB64 !== null) file.enc = await encryptJsonWithKey(shard.payload, base64ToBytes(keyB64));
   else file.payload = shard.payload;
   return utf8Encode(JSON.stringify(file));
+}
+
+export function readRemoteShardEnvelopeHeader(bytes: Uint8Array): RemoteScopeEnvelopeHeader | null {
+  const file = parseJsonBytes<RemoteShardFile>(bytes);
+  if (!file || file.schema !== 'simple_sync_shard_v2') return null;
+  return file.envelope_header ?? null;
 }
 
 /** Returns null if the file is not a valid v2 shard; throws if encrypted and no key / wrong key. */

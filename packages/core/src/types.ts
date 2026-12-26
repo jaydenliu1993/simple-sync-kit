@@ -4,7 +4,7 @@
  * Zero Node.js or platform-specific dependencies.
  */
 
-export const SIMPLE_SYNC_KIT_VERSION = '1.0.5';
+export const SIMPLE_SYNC_KIT_VERSION = '1.1.0';
 export const SIMPLE_SYNC_LAYOUT_VERSION = 2;
 export const SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 export const SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -364,6 +364,22 @@ export interface SyncScopeDescriptor {
   isArchived?: number;
   sharedKeyB64?: string;
   memberPublicKeys?: Record<string, string>;
+  /** Pre-wrapped RSA-OAEP shared key envelopes keyed by lowercase username (produced by simple-account-kit). */
+  keyEnvelopes?: Record<string, string>;
+  /** Forces one-shot upload even after ownership transfer or archival when local role downgraded. */
+  pendingPush?: boolean;
+}
+
+export interface RemoteScopeEnvelopeHeader {
+  book_uuid: string;
+  book_name?: string;
+  scope: 'private' | 'shared';
+  owner_username: string;
+  updated_at?: string;
+  sharing_updated_at?: string;
+  book_updated_at?: string;
+  is_archived?: boolean;
+  key_envelopes?: Record<string, string>;
 }
 
 export interface SyncScopeShard {
@@ -437,6 +453,17 @@ export interface ISyncAppDelegate {
 
   /** Optional hook called after local DB updates so host can flush SQLite to disk/IndexedDB */
   persistLocalState?(): void | Promise<void>;
+
+  /** Optional outer-envelope ACL hook (pairs with simple-account-kit `evaluateRemoteBookEnvelope`) called BEFORE shard decryption. */
+  onRemoteScopeEnvelope?(
+    header: RemoteScopeEnvelopeHeader,
+  ): { changed: boolean; skipDecrypt: boolean; revokedBookUuid?: string } | Promise<{ changed: boolean; skipDecrypt: boolean; revokedBookUuid?: string }>;
+
+  /** Optional callback invoked when a shared scope key is unwrapped from a remote RSA-OAEP envelope. */
+  onScopeSharedKeyUnwrapped?(scopeId: string, sharedKeyB64: string, sharingUpdatedAt?: string): boolean | void | Promise<boolean | void>;
+
+  /** Optional callback invoked after a `pendingPush` scope shard has been uploaded cleanly. */
+  clearScopePendingPush?(scopeId: string): void | Promise<void>;
 }
 
 // ============================================================

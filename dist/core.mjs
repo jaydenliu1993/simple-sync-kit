@@ -1,7 +1,7 @@
 import { deflateRaw, inflateRaw, inflate } from 'pako';
 
 // packages/core/src/types.ts
-var SIMPLE_SYNC_KIT_VERSION = "1.0.5";
+var SIMPLE_SYNC_KIT_VERSION = "1.1.0";
 var SIMPLE_SYNC_LAYOUT_VERSION = 2;
 var SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 var SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -2932,7 +2932,7 @@ async function updateRegistry(adapter, entry, now, options = {}) {
     throw e;
   }
 }
-async function encodeShardFile(shard, keyB64) {
+async function encodeShardFile(shard, keyB64, envelopeHeader) {
   const file = {
     schema: "simple_sync_shard_v2",
     scope_id: shard.scope_id,
@@ -2940,11 +2940,17 @@ async function encodeShardFile(shard, keyB64) {
     content_hash: shard.content_hash,
     updated_at: shard.updated_at,
     encrypted: keyB64 !== null,
+    ...envelopeHeader ? { envelope_header: envelopeHeader } : {},
     meta: shard.meta
   };
   if (keyB64 !== null) file.enc = await encryptJsonWithKey(shard.payload, base64ToBytes(keyB64));
   else file.payload = shard.payload;
   return utf8Encode(JSON.stringify(file));
+}
+function readRemoteShardEnvelopeHeader(bytes) {
+  const file = parseJsonBytes(bytes);
+  if (!file || file.schema !== "simple_sync_shard_v2") return null;
+  return file.envelope_header ?? null;
 }
 async function decodeShardFile(bytes, keyB64) {
   const file = parseJsonBytes(bytes);
@@ -4378,13 +4384,36 @@ var SimpleSyncEngine = class {
         const r = await this.readTracked(adapter, cacheScope, shardPath, force);
         if (r.unchanged || !r.data) continue;
         const scopeHint = shardPath.split("/").slice(-2, -1)[0];
+        const envHeader = readRemoteShardEnvelopeHeader(r.data);
+        if (envHeader && delegate.onRemoteScopeEnvelope) {
+          const acl = await delegate.onRemoteScopeEnvelope(envHeader);
+          if (acl.changed) result.pulled_records += 1;
+          if (acl.skipDecrypt) {
+            await this.rememberEtag(cacheScope, shardPath, r.etag);
+            if (remoteHash) await delegate.setSyncState(stateKey, remoteHash);
+            continue;
+          }
+        }
+        let scopeKey = resolveScopeKey(delegate, scopes.get(scopeHint));
+        const curUserLower = delegate.getCurrentUsername()?.trim().toLowerCase() || "";
+        let unwrappedKeyB64 = null;
+        if (envHeader?.scope === "shared" && curUserLower && envHeader.key_envelopes?.[curUserLower] && keys?.privateKey) {
+          try {
+            unwrappedKeyB64 = await unwrapKeyWithRsaPrivate(envHeader.key_envelopes[curUserLower], keys.privateKey);
+            scopeKey = unwrappedKeyB64;
+          } catch {
+          }
+        }
         let shard;
         try {
-          shard = await decodeShardFile(r.data, resolveScopeKey(delegate, scopes.get(scopeHint)));
+          shard = await decodeShardFile(r.data, scopeKey);
         } catch {
           continue;
         }
         if (!shard) continue;
+        if (unwrappedKeyB64 && delegate.onScopeSharedKeyUnwrapped) {
+          await delegate.onScopeSharedKeyUnwrapped(shard.scope_id, unwrappedKeyB64, envHeader?.sharing_updated_at);
+        }
         const merged = await delegate.mergeScopeShard(shard);
         result.pulled_records += Number(merged) || 0;
         await this.rememberEtag(cacheScope, shardPath, r.etag);
@@ -4498,7 +4527,7 @@ var SimpleSyncEngine = class {
       const shardPath = paths.shardPath(shard.scope_id, shard.device_id);
       activeOwnShardPaths.add(shardPath);
       const stateKey = `pushed_hash:${cacheScope}:${desc.scopeId}`;
-      const unchanged = !force && await this.getState(stateKey) === shard.content_hash && index.shard_hashes[shardPath] === shard.content_hash;
+      const unchanged = !force && !desc.pendingPush && await this.getState(stateKey) === shard.content_hash && index.shard_hashes[shardPath] === shard.content_hash;
       if (unchanged) continue;
       let key = null;
       if (e2ee) {
@@ -4507,11 +4536,36 @@ var SimpleSyncEngine = class {
           throw new SyncError({ code: "AUTH_FAILED", message: `[${target.name}] \u5168\u7AEF\u5230\u7AEF\u52A0\u5BC6\u6A21\u5F0F\u9700\u8981\u5148\u767B\u5F55\u89E3\u9501\u5BC6\u94A5`, targetName: target.name });
         }
       }
+      let envelopeHeader;
+      if (desc.ownerUsername || desc.visibility || desc.keyEnvelopes || desc.sharingUpdatedAt || desc.isArchived) {
+        let keyEnvelopes = desc.keyEnvelopes;
+        if (!keyEnvelopes && desc.visibility === "shared" && desc.sharedKeyB64 && desc.memberPublicKeys) {
+          keyEnvelopes = {};
+          for (const [u, pub] of Object.entries(desc.memberPublicKeys)) {
+            if (!u || !pub) continue;
+            keyEnvelopes[u.trim().toLowerCase()] = await wrapKeyWithRsaPublic(desc.sharedKeyB64, pub);
+          }
+        }
+        envelopeHeader = {
+          book_uuid: desc.scopeId,
+          book_name: desc.name,
+          scope: desc.visibility ?? "private",
+          owner_username: desc.ownerUsername ?? delegate.getCurrentUsername() ?? "",
+          updated_at: shard.updated_at,
+          sharing_updated_at: desc.sharingUpdatedAt,
+          book_updated_at: desc.updatedAt,
+          is_archived: Boolean(desc.isArchived),
+          ...keyEnvelopes ? { key_envelopes: keyEnvelopes } : {}
+        };
+      }
       await maybeThrottle();
-      await writeBytes(adapter, shardPath, await encodeShardFile(shard, key), "application/json");
+      await writeBytes(adapter, shardPath, await encodeShardFile(shard, key, envelopeHeader), "application/json");
       if (!index.shards.includes(shardPath)) index.shards.push(shardPath);
       index.shard_hashes[shardPath] = shard.content_hash;
       await delegate.setSyncState(stateKey, shard.content_hash);
+      if (desc.pendingPush && delegate.clearScopePendingPush) {
+        await delegate.clearScopePendingPush(desc.scopeId);
+      }
       indexDirty = true;
       metaDirty = true;
       result.pushed_records += 1;

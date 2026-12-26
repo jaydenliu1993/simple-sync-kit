@@ -3,7 +3,7 @@
  * Shared across @simple-sync-kit/core, node, worker, react-headless, and react-ui.
  * Zero Node.js or platform-specific dependencies.
  */
-declare const SIMPLE_SYNC_KIT_VERSION = "1.0.5";
+declare const SIMPLE_SYNC_KIT_VERSION = "1.1.0";
 declare const SIMPLE_SYNC_LAYOUT_VERSION = 2;
 declare const SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 declare const SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -257,6 +257,21 @@ interface SyncScopeDescriptor {
     isArchived?: number;
     sharedKeyB64?: string;
     memberPublicKeys?: Record<string, string>;
+    /** Pre-wrapped RSA-OAEP shared key envelopes keyed by lowercase username (produced by simple-account-kit). */
+    keyEnvelopes?: Record<string, string>;
+    /** Forces one-shot upload even after ownership transfer or archival when local role downgraded. */
+    pendingPush?: boolean;
+}
+interface RemoteScopeEnvelopeHeader {
+    book_uuid: string;
+    book_name?: string;
+    scope: 'private' | 'shared';
+    owner_username: string;
+    updated_at?: string;
+    sharing_updated_at?: string;
+    book_updated_at?: string;
+    is_archived?: boolean;
+    key_envelopes?: Record<string, string>;
 }
 interface SyncScopeShard {
     scope_id: string;
@@ -316,6 +331,20 @@ interface ISyncAppDelegate {
     }): number | Promise<number>;
     /** Optional hook called after local DB updates so host can flush SQLite to disk/IndexedDB */
     persistLocalState?(): void | Promise<void>;
+    /** Optional outer-envelope ACL hook (pairs with simple-account-kit `evaluateRemoteBookEnvelope`) called BEFORE shard decryption. */
+    onRemoteScopeEnvelope?(header: RemoteScopeEnvelopeHeader): {
+        changed: boolean;
+        skipDecrypt: boolean;
+        revokedBookUuid?: string;
+    } | Promise<{
+        changed: boolean;
+        skipDecrypt: boolean;
+        revokedBookUuid?: string;
+    }>;
+    /** Optional callback invoked when a shared scope key is unwrapped from a remote RSA-OAEP envelope. */
+    onScopeSharedKeyUnwrapped?(scopeId: string, sharedKeyB64: string, sharingUpdatedAt?: string): boolean | void | Promise<boolean | void>;
+    /** Optional callback invoked after a `pendingPush` scope shard has been uploaded cleanly. */
+    clearScopePendingPush?(scopeId: string): void | Promise<void>;
 }
 interface SyncTargetRunResult {
     target_id: string;
@@ -1051,4 +1080,4 @@ declare class SyncScheduler {
 }
 
 export { CHUNK_MAGIC_LEGACY_JIANKANG, CHUNK_MAGIC_V2, CHUNK_SIZE_BYTES, DEFAULT_GRACE_PERIOD_DAYS, DEFAULT_KDF_ITERATIONS, DEFAULT_SYNC_POLICY, LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL, LEGACY_JIANKANG_PATHS, LEGACY_JIANZHANG_PATHS, MemoryStorageAdapter, PAIRING_MAX_SINGLE, PAIRING_MULTIPART_PREFIX, PAIRING_PIN_ITERATIONS, PAIRING_PREFIX, PAIRING_SLICE_SIZE, PAIRING_URL_FRAGMENT, REGISTRY_PATH, S3CompatibleAdapter, SERVER_API_CHUNK_SIZE, SIMPLE_SYNC_KIT_VERSION, SIMPLE_SYNC_LAYOUT_VERSION, SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL, SIMPLE_SYNC_PROTOCOL_VERSION, SYNC_TARGET_PRESETS, ServerApiAdapter, SimpleSyncEngine, SimpleSyncMigrator, SyncError, SyncScheduler, WebDavAdapter, applyDecodedPairingTargets, assembleMultipartQrChunks, attachBrowserLifecycleFlush, base64ToBytes, buildAndroidAppIntentUrl, buildAppSyncPaths, buildLegacyJianzhangShardAad, buildTargetFromPreset, bytesToBase64, bytesToBase64Url, canonicalAuthSnapshotHash, cleanupMigratedLegacyFiles, crc16, createCoreStorageAdapter, createUserKeyBundle, decodePairingToken, decryptBytesAesGcm, decryptChunkedBinary, decryptJsonWithKey, decryptLegacyJianzhangShard, deriveKeyBytesFromPassword, detectLegacyLayout, encodePairingConfig, encodeUrlPathSegments, encryptBytesAesGcm, encryptChunkedBinary, encryptJsonWithKey, encryptLegacyJianzhangShard, ensureMigratedOrSweep, extractQrConfigToken, fetchWithRateLimitRetry, filterPresetsByPlatform, findSyncTargetPreset, formatEffectiveSyncDir, formatHttpStorageError, generateUuid, getSyncPresetGroupLabel, getSyncProviderLabel, getSyncTargetTypeLabel, hashPassword, importAesKeyFromRaw, isChunkedEncryptedBinary, isLegacyJianzhangShardEnvelope, isLegacyPasswordHash, isLocalDirSupportedOnPlatform, isPinProtectedPairingToken, isTargetConfigured, legacyJianzhangMobileHash, nextMonotonicTimestamp, normalizeAppId, normalizeRelPath, normalizeTargetEndpoint, normalizeTargetRootForApp, normalizeWebDavBaseUrl, parseMultipartQrChunk, parsePropfind, randomBase64, randomBytes, readAuthWithLegacyFallback, resolveActiveSyncTargets, resolveBrowserWebDavUrl, rewrapUmkWithNewPassword, sanitizeErrorBody, sanitizePathSegment, sha256Hex, signSigV4, summarizeSyncStatus, toNetworkError, unlockUserKeyBundle, unwrapKeyWithRsaPrivate, utf8ToBase64, verifyPassword, wrapKeyWithRsaPublic, wrapQrChunkAsUniversalUrl };
-export type { AesGcmEnvelope, AppSyncPaths, AuthReadResult, AuthSnapshot, BrowserWebDavProxyOptions, CleanupOptions, CleanupResult, CreateAdapterOptions, FetchLike, ISyncAppDelegate, ISyncStorageAdapter, LegacyDetection, LegacyJianzhangShardEnvelope, LegacyLayoutKind, MemoryFault, MemoryFaultKind, MemoryFaultOp, MemoryStats, MigrationCheckpoint, MigrationParams, MigrationRecord, MigrationReport, MultipartQrChunk, OverallSyncHealth, PairingDecodeResult, PairingEncodeOptions, PairingEncodeResult, PairingImportMode, PairingPayload, PullAuthResult, RateLimitRetryOptions, RemoteAppManifest, RemoteIndexManifest, RemoteRegistryAppEntry, RemoteRegistryFile, SchedulerEngine, SigV4Input, SimpleSyncEngineOptions, SimpleSyncMigratorOptions, StorageListEntry, StorageReadResult, StorageTestResult, SyncAllResult, SyncAttachmentDescriptor, SyncAttachmentIndexEntry, SyncDirection, SyncErrorCode, SyncPhase, SyncPlatform, SyncPolicyConfig, SyncPrivacyMode, SyncRunOptions, SyncSchedulerListener, SyncSchedulerOptions, SyncSchedulerRunOptions, SyncSchedulerState, SyncScopeDescriptor, SyncScopeShard, SyncStatusSummary, SyncTargetConfig, SyncTargetPreset, SyncTargetProvider, SyncTargetRunResult, SyncTargetType, UnlockedUserKeys, UserKeyBundle };
+export type { AesGcmEnvelope, AppSyncPaths, AuthReadResult, AuthSnapshot, BrowserWebDavProxyOptions, CleanupOptions, CleanupResult, CreateAdapterOptions, FetchLike, ISyncAppDelegate, ISyncStorageAdapter, LegacyDetection, LegacyJianzhangShardEnvelope, LegacyLayoutKind, MemoryFault, MemoryFaultKind, MemoryFaultOp, MemoryStats, MigrationCheckpoint, MigrationParams, MigrationRecord, MigrationReport, MultipartQrChunk, OverallSyncHealth, PairingDecodeResult, PairingEncodeOptions, PairingEncodeResult, PairingImportMode, PairingPayload, PullAuthResult, RateLimitRetryOptions, RemoteAppManifest, RemoteIndexManifest, RemoteRegistryAppEntry, RemoteRegistryFile, RemoteScopeEnvelopeHeader, SchedulerEngine, SigV4Input, SimpleSyncEngineOptions, SimpleSyncMigratorOptions, StorageListEntry, StorageReadResult, StorageTestResult, SyncAllResult, SyncAttachmentDescriptor, SyncAttachmentIndexEntry, SyncDirection, SyncErrorCode, SyncPhase, SyncPlatform, SyncPolicyConfig, SyncPrivacyMode, SyncRunOptions, SyncSchedulerListener, SyncSchedulerOptions, SyncSchedulerRunOptions, SyncSchedulerState, SyncScopeDescriptor, SyncScopeShard, SyncStatusSummary, SyncTargetConfig, SyncTargetPreset, SyncTargetProvider, SyncTargetRunResult, SyncTargetType, UnlockedUserKeys, UserKeyBundle };

@@ -3,7 +3,7 @@
  * Shared across @simple-sync-kit/core, node, worker, react-headless, and react-ui.
  * Zero Node.js or platform-specific dependencies.
  */
-declare const SIMPLE_SYNC_KIT_VERSION = "1.0.5";
+declare const SIMPLE_SYNC_KIT_VERSION = "1.1.0";
 type SyncTargetType = 'webdav' | 's3' | 'server_api' | 'local_dir';
 type SyncTargetProvider = 'jianguoyun' | 'alist' | '123pan' | 'pikpak' | 'teracloud' | 'koofr' | 'pcloud' | 'box' | 'yandex' | 'nextcloud' | 'nas' | 'baidu' | 'quark' | 'onedrive' | 'icloud' | 'gdrive' | 'dropbox' | 'r2' | 'oss' | 'cos' | 'minio' | 's3' | 'custom';
 type SyncDirection = 'bidirectional' | 'push_only' | 'pull_only';
@@ -137,6 +137,21 @@ interface SyncScopeDescriptor {
     isArchived?: number;
     sharedKeyB64?: string;
     memberPublicKeys?: Record<string, string>;
+    /** Pre-wrapped RSA-OAEP shared key envelopes keyed by lowercase username (produced by simple-account-kit). */
+    keyEnvelopes?: Record<string, string>;
+    /** Forces one-shot upload even after ownership transfer or archival when local role downgraded. */
+    pendingPush?: boolean;
+}
+interface RemoteScopeEnvelopeHeader {
+    book_uuid: string;
+    book_name?: string;
+    scope: 'private' | 'shared';
+    owner_username: string;
+    updated_at?: string;
+    sharing_updated_at?: string;
+    book_updated_at?: string;
+    is_archived?: boolean;
+    key_envelopes?: Record<string, string>;
 }
 interface SyncScopeShard {
     scope_id: string;
@@ -196,6 +211,20 @@ interface ISyncAppDelegate {
     }): number | Promise<number>;
     /** Optional hook called after local DB updates so host can flush SQLite to disk/IndexedDB */
     persistLocalState?(): void | Promise<void>;
+    /** Optional outer-envelope ACL hook (pairs with simple-account-kit `evaluateRemoteBookEnvelope`) called BEFORE shard decryption. */
+    onRemoteScopeEnvelope?(header: RemoteScopeEnvelopeHeader): {
+        changed: boolean;
+        skipDecrypt: boolean;
+        revokedBookUuid?: string;
+    } | Promise<{
+        changed: boolean;
+        skipDecrypt: boolean;
+        revokedBookUuid?: string;
+    }>;
+    /** Optional callback invoked when a shared scope key is unwrapped from a remote RSA-OAEP envelope. */
+    onScopeSharedKeyUnwrapped?(scopeId: string, sharedKeyB64: string, sharingUpdatedAt?: string): boolean | void | Promise<boolean | void>;
+    /** Optional callback invoked after a `pendingPush` scope shard has been uploaded cleanly. */
+    clearScopePendingPush?(scopeId: string): void | Promise<void>;
 }
 interface SyncTargetRunResult {
     target_id: string;

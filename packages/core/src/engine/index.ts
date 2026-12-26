@@ -11,6 +11,8 @@ import {
   encryptJsonWithKey,
   isChunkedEncryptedBinary,
   sha256Hex,
+  unwrapKeyWithRsaPrivate,
+  wrapKeyWithRsaPublic,
 } from '../crypto';
 import { buildAppSyncPaths, normalizeAppId, normalizeTargetRootForApp, type AppSyncPaths } from '../layout';
 import { SimpleSyncMigrator } from '../migrator';
@@ -28,6 +30,7 @@ import {
   type MigrationReport,
   type RemoteAppManifest,
   type RemoteIndexManifest,
+  type RemoteScopeEnvelopeHeader,
   type SyncAllResult,
   type SyncAttachmentDescriptor,
   type SyncAttachmentIndexEntry,
@@ -43,6 +46,7 @@ import {
   isoNow,
   parseJsonBytes,
   readJson,
+  readRemoteShardEnvelopeHeader,
   resolveScopeKey,
   stableHash,
   updateRegistry,
@@ -491,13 +495,41 @@ export class SimpleSyncEngine {
         const r = await this.readTracked(adapter, cacheScope, shardPath, force);
         if (r.unchanged || !r.data) continue;
         const scopeHint = shardPath.split('/').slice(-2, -1)[0];
+
+        // Evaluate non-sensitive outer envelope ACL BEFORE decryption (pairs with simple-account-kit)
+        const envHeader = readRemoteShardEnvelopeHeader(r.data);
+        if (envHeader && delegate.onRemoteScopeEnvelope) {
+          const acl = await delegate.onRemoteScopeEnvelope(envHeader);
+          if (acl.changed) result.pulled_records += 1;
+          if (acl.skipDecrypt) {
+            await this.rememberEtag(cacheScope, shardPath, r.etag);
+            if (remoteHash) await delegate.setSyncState(stateKey, remoteHash);
+            continue;
+          }
+        }
+
+        let scopeKey = resolveScopeKey(delegate, scopes.get(scopeHint));
+        const curUserLower = delegate.getCurrentUsername()?.trim().toLowerCase() || '';
+        let unwrappedKeyB64: string | null = null;
+        if (envHeader?.scope === 'shared' && curUserLower && envHeader.key_envelopes?.[curUserLower] && keys?.privateKey) {
+          try {
+            unwrappedKeyB64 = await unwrapKeyWithRsaPrivate(envHeader.key_envelopes[curUserLower], keys.privateKey);
+            scopeKey = unwrappedKeyB64;
+          } catch {
+            // Fall back to known scope key if unwrap fails
+          }
+        }
+
         let shard;
         try {
-          shard = await decodeShardFile(r.data, resolveScopeKey(delegate, scopes.get(scopeHint)));
+          shard = await decodeShardFile(r.data, scopeKey);
         } catch {
           continue; // cannot decrypt yet (e.g. awaiting login / key share) - retry next round
         }
         if (!shard) continue;
+        if (unwrappedKeyB64 && delegate.onScopeSharedKeyUnwrapped) {
+          await delegate.onScopeSharedKeyUnwrapped(shard.scope_id, unwrappedKeyB64, envHeader?.sharing_updated_at);
+        }
         const merged = await delegate.mergeScopeShard(shard);
         result.pulled_records += Number(merged) || 0;
         await this.rememberEtag(cacheScope, shardPath, r.etag);
@@ -644,6 +676,7 @@ export class SimpleSyncEngine {
       const stateKey = `pushed_hash:${cacheScope}:${desc.scopeId}`;
       const unchanged =
         !force &&
+        !desc.pendingPush &&
         (await this.getState(stateKey)) === shard.content_hash &&
         index.shard_hashes[shardPath] === shard.content_hash;
       if (unchanged) continue;
@@ -655,11 +688,38 @@ export class SimpleSyncEngine {
           throw new SyncError({ code: 'AUTH_FAILED', message: `[${target.name}] 全端到端加密模式需要先登录解锁密钥`, targetName: target.name });
         }
       }
+
+      let envelopeHeader: RemoteScopeEnvelopeHeader | undefined;
+      if (desc.ownerUsername || desc.visibility || desc.keyEnvelopes || desc.sharingUpdatedAt || desc.isArchived) {
+        let keyEnvelopes = desc.keyEnvelopes;
+        if (!keyEnvelopes && desc.visibility === 'shared' && desc.sharedKeyB64 && desc.memberPublicKeys) {
+          keyEnvelopes = {};
+          for (const [u, pub] of Object.entries(desc.memberPublicKeys)) {
+            if (!u || !pub) continue;
+            keyEnvelopes[u.trim().toLowerCase()] = await wrapKeyWithRsaPublic(desc.sharedKeyB64, pub);
+          }
+        }
+        envelopeHeader = {
+          book_uuid: desc.scopeId,
+          book_name: desc.name,
+          scope: desc.visibility ?? 'private',
+          owner_username: desc.ownerUsername ?? delegate.getCurrentUsername() ?? '',
+          updated_at: shard.updated_at,
+          sharing_updated_at: desc.sharingUpdatedAt,
+          book_updated_at: desc.updatedAt,
+          is_archived: Boolean(desc.isArchived),
+          ...(keyEnvelopes ? { key_envelopes: keyEnvelopes } : {}),
+        };
+      }
+
       await maybeThrottle();
-      await writeBytes(adapter, shardPath, await encodeShardFile(shard, key), 'application/json');
+      await writeBytes(adapter, shardPath, await encodeShardFile(shard, key, envelopeHeader), 'application/json');
       if (!index.shards.includes(shardPath)) index.shards.push(shardPath);
       index.shard_hashes[shardPath] = shard.content_hash;
       await delegate.setSyncState(stateKey, shard.content_hash);
+      if (desc.pendingPush && delegate.clearScopePendingPush) {
+        await delegate.clearScopePendingPush(desc.scopeId);
+      }
       indexDirty = true;
       metaDirty = true;
       result.pushed_records += 1;
