@@ -1,6 +1,6 @@
-import { SyncError, createCoreStorageAdapter } from './core.mjs';
+import { SyncError, normalizeTargetRootForApp, createCoreStorageAdapter } from './core.mjs';
 export { SIMPLE_SYNC_KIT_VERSION } from './core.mjs';
-import { existsSync, statSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, renameSync, readdirSync } from 'fs';
+import { existsSync, statSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, renameSync, rmdirSync, readdirSync } from 'fs';
 import path from 'path';
 import { gzipSync, gunzipSync } from 'zlib';
 
@@ -185,6 +185,17 @@ var LocalDirAdapter = class {
       throw toSyncError(e, "\u5220\u9664\u6587\u4EF6\u5931\u8D25", this.targetName);
     }
   }
+  async deleteDir(relDir) {
+    const abs = this.resolveSafe(relDir);
+    if (abs === this.rootDir) return;
+    try {
+      rmdirSync(abs);
+    } catch (e) {
+      const code = e?.code;
+      if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST") return;
+      throw toSyncError(e, "\u5220\u9664\u7A7A\u76EE\u5F55\u5931\u8D25", this.targetName);
+    }
+  }
   async moveFile(fromRelPath, toRelPath) {
     const from = this.resolveSafe(fromRelPath);
     const to = this.resolveSafe(toRelPath);
@@ -241,20 +252,21 @@ function decompressGzip(data) {
 
 // packages/node/src/index.ts
 function createNodeStorageAdapter(target, options = {}) {
-  if (target.type === "local_dir") {
-    const dir = target.local_dir?.trim();
+  const effectiveTarget = options.appId ? normalizeTargetRootForApp(target, options.appId) : target;
+  if (effectiveTarget.type === "local_dir") {
+    const dir = effectiveTarget.local_dir?.trim();
     if (!dir) {
       throw new SyncError({
         code: "INVALID_CONFIG",
-        message: `${target.name ? `[${target.name}] ` : ""}Local directory path is not configured`,
-        targetName: target.name
+        message: `${effectiveTarget.name ? `[${effectiveTarget.name}] ` : ""}Local directory path is not configured`,
+        targetName: effectiveTarget.name
       });
     }
-    return new LocalDirAdapter(dir, { targetId: target.id, targetName: target.name });
+    return new LocalDirAdapter(dir, { targetId: effectiveTarget.id, targetName: effectiveTarget.name });
   }
   const { directFetch, fetchFn, ...coreOptions } = options;
   const fetchImpl = fetchFn ?? createDirectChinaWebDavFetch(directFetch);
-  return createCoreStorageAdapter(target, fetchImpl, coreOptions);
+  return createCoreStorageAdapter(effectiveTarget, fetchImpl, coreOptions);
 }
 
 export { LocalDirAdapter, compressGzip, createDirectChinaWebDavFetch, createNodeStorageAdapter, decompressGzip, isDomesticDirectHost };

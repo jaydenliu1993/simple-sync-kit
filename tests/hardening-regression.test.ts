@@ -2,18 +2,24 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MemoryStorageAdapter,
   SimpleSyncEngine,
+  SimpleSyncMigrator,
   SyncScheduler,
   WebDavAdapter,
   buildAppSyncPaths,
   canonicalAuthSnapshotHash,
+  formatEffectiveSyncDir,
   hashPassword,
   isLegacyPasswordHash,
   legacyJianzhangMobileHash,
+  normalizeAppId,
+  normalizeTargetRootForApp,
   resolveBrowserWebDavUrl,
   verifyPassword,
   type AuthSnapshot,
   type ISyncAppDelegate,
+  type RemoteAppManifest,
   type RemoteIndexManifest,
+  type RemoteRegistryFile,
   type SyncScopeDescriptor,
   type SyncScopeShard,
   type SyncTargetConfig,
@@ -420,5 +426,236 @@ describe('Hardening rules merged from jianzhang-ledger & production incident aud
     expect(moveReq!.url).toContain('/dav/%E8%BD%AF%E4%BB%B6%E5%90%8C%E6%AD%A5/DAV/SimpleWell/');
     expect(moveReq!.destination).toContain('/dav/%E8%BD%AF%E4%BB%B6%E5%90%8C%E6%AD%A5/DAV/SimpleWell/jiankang/vaults/');
     expect(/[^\x00-\x7f]/.test(moveReq!.destination!)).toBe(false);
+  });
+
+  it('9. Preserves Simple-series PascalCase appIds (SimpleWell / SimpleLedger) and prevents <appId>/<appId> double nesting', () => {
+    expect(normalizeAppId('SimpleWell')).toBe('SimpleWell');
+    expect(normalizeAppId('SimpleLedger')).toBe('SimpleLedger');
+    expect(buildAppSyncPaths('SimpleWell').manifest).toBe('SimpleWell/manifest.json');
+    expect(buildAppSyncPaths('SimpleLedger').manifest).toBe('SimpleLedger/manifest.json');
+
+    // Universal DAV root stays intact -> effective dir appends SimpleWell
+    const davUniversal = mkTarget('dav-u', {
+      webdav_url: 'https://dav.jianguoyun.com/dav/软件同步/DAV',
+    });
+    expect(normalizeTargetRootForApp(davUniversal, 'SimpleWell').webdav_url).toBe(
+      'https://dav.jianguoyun.com/dav/软件同步/DAV',
+    );
+    expect(formatEffectiveSyncDir(davUniversal, 'SimpleWell')).toBe(
+      'https://dav.jianguoyun.com/dav/软件同步/DAV/SimpleWell',
+    );
+    expect(formatEffectiveSyncDir(davUniversal, 'SimpleLedger')).toBe(
+      'https://dav.jianguoyun.com/dav/软件同步/DAV/SimpleLedger',
+    );
+
+    // Universal direct root stays intact
+    const directUniversal = mkTarget('dav-d', {
+      webdav_url: 'https://dav.jianguoyun.com/dav/软件同步',
+    });
+    expect(formatEffectiveSyncDir(directUniversal, 'SimpleWell')).toBe(
+      'https://dav.jianguoyun.com/dav/软件同步/SimpleWell',
+    );
+
+    // App-suffixed DAV URL strips trailing /SimpleWell -> NO SimpleWell/SimpleWell double nesting
+    const davSuffixed = mkTarget('dav-s', {
+      webdav_url: 'https://dav.jianguoyun.com/dav/软件同步/DAV/SimpleWell/',
+    });
+    expect(normalizeTargetRootForApp(davSuffixed, 'SimpleWell').webdav_url).toBe(
+      'https://dav.jianguoyun.com/dav/%E8%BD%AF%E4%BB%B6%E5%90%8C%E6%AD%A5/DAV',
+    );
+    expect(formatEffectiveSyncDir(davSuffixed, 'SimpleWell')).toBe(
+      'https://dav.jianguoyun.com/dav/软件同步/DAV/SimpleWell',
+    );
+
+    // App-suffixed Windows local_dir strips trailing \SimpleWell
+    const localSuffixed = mkTarget('loc-s', {
+      type: 'local_dir',
+      local_dir: 'E:\\Nutstore\\软件同步\\SimpleWell\\',
+    });
+    expect(normalizeTargetRootForApp(localSuffixed, 'SimpleWell').local_dir).toBe('E:\\Nutstore\\软件同步');
+    expect(formatEffectiveSyncDir(localSuffixed, 'SimpleWell')).toBe('E:\\Nutstore\\软件同步\\SimpleWell');
+
+    // Universal Windows local_dir stays intact
+    const localUniversal = mkTarget('loc-u', {
+      type: 'local_dir',
+      local_dir: 'E:\\Nutstore\\软件同步',
+    });
+    expect(normalizeTargetRootForApp(localUniversal, 'SimpleWell').local_dir).toBe('E:\\Nutstore\\软件同步');
+    expect(formatEffectiveSyncDir(localUniversal, 'SimpleWell')).toBe('E:\\Nutstore\\软件同步\\SimpleWell');
+  });
+
+  it('10. Seamlessly migrates transitional SimpleWell/jiankang/ namespace up to SimpleWell/, moves attachments, cleans jiankang/, and protects live v2 config on legacy cleanup', async () => {
+    const cloud = new MemoryStorageAdapter('nutstore-dav', { supportsMove: true });
+    // Seed exact real Nutstore state left by v1.4.1 inside universal DAV root:
+    // DAV/SimpleWell/manifest.json (legacy v1) + DAV/SimpleWell/jiankang/... (v1.4.1 transitional v2)
+    cloud.seedJson('SimpleWell/manifest.json', {
+      app: 'jiankang-app',
+      sync_protocol_version: 1,
+      min_compatible_client_protocol: 99,
+    });
+    cloud.seedJson('SimpleWell/config/auth_members.jya.json', {
+      members: [{ username: 'liuzhe', password_hash: 'h1', auth_updated_at: '2026-12-25T10:00:00Z' }],
+    });
+    cloud.seedJson('SimpleWell/config/app_settings.json', { personal_cost_mode: 'cash' });
+    cloud.seedJson('SimpleWell/database/index_manifest.json', { shards: [], attachments: {} });
+    cloud.seedJson('SimpleWell/.simple-sync/registry.json', {
+      schema: 'simple_sync_registry_v1',
+      updated_at: '2026-12-26T05:16:00Z',
+      apps: { jiankang: { app_id: 'jiankang', layout_version: 2, updated_at: '2026-12-26T05:16:00Z' } },
+    });
+
+    // Transitional v2 files under SimpleWell/jiankang/
+    cloud.seedJson('SimpleWell/jiankang/manifest.json', {
+      schema: 'simple_sync_manifest_v2',
+      app_id: 'jiankang',
+      app_name: '简康 WellLedger',
+      app_version: '1.4.1',
+      layout_version: 2,
+      protocol_version: 2,
+      min_compatible_client_protocol: 2,
+      privacy_mode: 'plain_vault_enc_auth',
+      last_device_id: 'win_01',
+      updated_at: '2026-12-26T07:00:00Z',
+      migration: {
+        from_layout: 'jiankang',
+        started_at: '2026-12-26T05:16:00Z',
+        completed_at: '2026-12-26T06:54:00Z',
+        grace_until: '2027-01-09T06:51:00Z',
+        migrated_shards: 1,
+        migrated_attachments_moved: 1,
+        migrated_attachments_copied: 0,
+        legacy_paths_snapshot: [
+          'database/index_manifest.json',
+          'config/auth_members.jya.json',
+          'config/app_settings.json',
+        ],
+      },
+    });
+    cloud.seedJson('SimpleWell/jiankang/config/auth_members.enc.json', {
+      schema: 'simple_sync_auth_v2',
+      updated_at: '2026-12-26T07:00:00Z',
+      members: [{ username: 'liuzhe', password_hash: 'h2', auth_updated_at: '2026-12-26T07:00:00Z' }],
+    });
+    cloud.seedJson('SimpleWell/jiankang/config/app_settings.json', { personal_cost_mode: 'cash', migrated: true });
+    cloud.seedJson('SimpleWell/jiankang/config/secrets.enc.json', { v: 1, alg: 'AES-256-GCM', iv: 'a', ct: 'b' });
+    cloud.seedJson('SimpleWell/jiankang/shards/p1/dev_mob_01.ssync.json', {
+      schema: 'simple_sync_shard_v2',
+      scope_id: 'p1',
+      device_id: 'mob_01',
+      content_hash: 'hash-mob',
+      updated_at: '2026-12-26T06:50:00Z',
+      encrypted: false,
+      payload: { visits: [{ id: 'v-2026-12-20', updated_at: '2026-12-26T03:05:43Z' }] },
+    });
+    cloud.seedText('SimpleWell/jiankang/vaults/member_1/visits/2026/receipt.jpg', 'JPEG-BYTES');
+    cloud.seedJson('SimpleWell/jiankang/index/index_manifest.json', {
+      schema: 'simple_sync_index_v2',
+      app_id: 'jiankang',
+      protocol_version: 2,
+      updated_at: '2026-12-26T07:00:00Z',
+      shards: ['jiankang/shards/p1/dev_mob_01.ssync.json'],
+      shard_hashes: { 'jiankang/shards/p1/dev_mob_01.ssync.json': 'hash-mob' },
+      attachments: {
+        'att-1': {
+          att_id: 'att-1',
+          rel_path: 'member_1/visits/2026/receipt.jpg',
+          sha256: 'abc',
+          encrypted: false,
+          size: 10,
+        },
+      },
+    });
+
+    class SimpleWellDelegate extends HarnessDelegate {
+      override readonly appId = 'SimpleWell';
+      override readonly appName = 'SimpleWell';
+      override readonly appVersion = '1.4.2';
+      mergedScopes = new Map<string, SyncScopeShard>();
+      override mergeScopeShard(shard: SyncScopeShard): number {
+        this.mergedScopes.set(shard.scope_id, shard);
+        return 1;
+      }
+    }
+
+    const desktop = new SimpleWellDelegate('win_01', 'liuzhe', [
+      { username: 'liuzhe', password_hash: 'h2', auth_updated_at: '2026-12-26T07:00:00Z' },
+    ]);
+    const engine = new SimpleSyncEngine({
+      delegate: desktop,
+      adapterFactory: () => cloud,
+    });
+    const t = mkTarget('dav', { webdav_url: 'https://dav.jianguoyun.com/dav/软件同步/DAV' });
+
+    const res = await engine.syncAll([t]);
+    expect(res.ok, res.results[0]?.message).toBe(true);
+    expect(res.results[0].migration?.detected).toBe('v2_rename');
+    expect(res.results[0].migration?.attachments_moved).toBe(1);
+
+    // 1. Canonical SimpleWell/manifest.json is now v2 with app_id = SimpleWell
+    const manifest = cloud.readJsonDirect<RemoteAppManifest>('SimpleWell/manifest.json');
+    expect(manifest?.schema).toBe('simple_sync_manifest_v2');
+    expect(manifest?.app_id).toBe('SimpleWell');
+    expect(manifest?.layout_version).toBe(2);
+
+    // 2. Attachment moved directly under SimpleWell/vaults/ and mobile shard merged + preserved
+    expect(cloud.readTextDirect('SimpleWell/vaults/member_1/visits/2026/receipt.jpg')).toBe('JPEG-BYTES');
+    expect(cloud.hasFile('SimpleWell/jiankang/vaults/member_1/visits/2026/receipt.jpg')).toBe(false);
+    expect(cloud.hasFile('SimpleWell/shards/p1/dev_mob_01.ssync.json')).toBe(true);
+    expect(desktop.mergedScopes.get('p1')).toBeDefined();
+
+    // 3. Transitional SimpleWell/jiankang/ files and stale nested SimpleWell/.simple-sync/ cleaned up
+    expect(cloud.listAllFilePaths().some((p) => p.startsWith('SimpleWell/jiankang/'))).toBe(false);
+    expect(cloud.hasFile('SimpleWell/.simple-sync/registry.json')).toBe(false);
+
+    // 4. Root registry cleanly registers SimpleWell
+    const reg = cloud.readJsonDirect<RemoteRegistryFile>('.simple-sync/registry.json');
+    expect(reg?.apps['SimpleWell']?.app_id).toBe('SimpleWell');
+    expect(reg?.apps['jiankang']).toBeUndefined();
+
+    // 5. Force legacy cleanup removes old v1 database/auth files WITHOUT touching live SimpleWell/config/app_settings.json!
+    const migrator = new SimpleSyncMigrator();
+    const cleaned = await migrator.cleanupMigratedLegacyFiles(cloud, 'SimpleWell', { force: true });
+    expect(cleaned.cleaned).toBe(true);
+    expect(cleaned.deleted).toContain('SimpleWell/database/index_manifest.json');
+    expect(cleaned.deleted).toContain('SimpleWell/config/auth_members.jya.json');
+    expect(cloud.hasFile('SimpleWell/config/app_settings.json')).toBe(true);
+    expect(cloud.hasFile('SimpleWell/manifest.json')).toBe(true);
+  });
+
+  it('11. SimpleLedger migrates in-place inside SimpleLedger/ under universal root while ignoring stray root v1 files', async () => {
+    const cloud = new MemoryStorageAdapter('nutstore-direct', { supportsMove: true });
+    // Stray ancient root file outside SimpleLedger/
+    cloud.seedJson('members_auth.jzauth.json', {
+      members: [{ username: 'ancient_stray', password_hash: 'old', auth_updated_at: '2020-01-01T00:00:00Z' }],
+    });
+    // Real active SimpleLedger v1 files inside SimpleLedger/
+    cloud.seedJson('SimpleLedger/members_auth.jzauth.json', {
+      members: [{ username: 'liuzhe', password_hash: 'real_hash', auth_updated_at: '2026-12-25T10:00:00Z' }],
+    });
+    cloud.seedJson('SimpleLedger/sync_manifest.jzindex.json', { shards: [] });
+
+    class SimpleLedgerDelegate extends HarnessDelegate {
+      override readonly appId = 'SimpleLedger';
+      override readonly appName = 'SimpleLedger';
+      override readonly appVersion = '1.5.0';
+    }
+
+    const ledger = new SimpleLedgerDelegate('win_02', 'liuzhe', []);
+    const engine = new SimpleSyncEngine({
+      delegate: ledger,
+      adapterFactory: () => cloud,
+    });
+    const t = mkTarget('direct', { type: 'local_dir', local_dir: 'E:\\Nutstore\\软件同步' });
+    const res = await engine.syncAll([t]);
+    expect(res.ok, res.results[0]?.message).toBe(true);
+
+    const manifest = cloud.readJsonDirect<RemoteAppManifest>('SimpleLedger/manifest.json');
+    expect(manifest?.app_id).toBe('SimpleLedger');
+    expect(manifest?.migration?.from_layout).toBe('jianzhang');
+    expect(manifest?.migration?.legacy_source_prefix).toBe('SimpleLedger');
+    expect(ledger.members.some((m) => m.username === 'liuzhe')).toBe(true);
+    expect(ledger.members.some((m) => m.username === 'ancient_stray')).toBe(false);
+    // Stray root file untouched
+    expect(cloud.hasFile('members_auth.jzauth.json')).toBe(true);
   });
 });

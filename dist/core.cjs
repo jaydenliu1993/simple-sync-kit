@@ -3,7 +3,7 @@
 var pako = require('pako');
 
 // packages/core/src/types.ts
-var SIMPLE_SYNC_KIT_VERSION = "1.0.0";
+var SIMPLE_SYNC_KIT_VERSION = "1.0.4";
 var SIMPLE_SYNC_LAYOUT_VERSION = 2;
 var SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 var SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -51,11 +51,101 @@ function sanitizePathSegment(raw, maxLen = 48) {
   return /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(result) ? `_${result}` : result;
 }
 function normalizeAppId(appId) {
-  const clean = (appId || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "");
+  const clean = (appId || "").trim().replace(/[^A-Za-z0-9_-]/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "");
   if (!clean) {
     throw new Error("simple-sync-kit: appId must be a non-empty alphanumeric identifier");
   }
   return clean;
+}
+function safeDecodeSegment(seg) {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+function normalizeTargetRootForApp(target, rawAppId) {
+  if (!rawAppId || !rawAppId.trim()) return target;
+  const appId = normalizeAppId(rawAppId);
+  const needle = appId.toLowerCase();
+  if (target.type === "webdav" && target.webdav_url) {
+    const trimmed = target.webdav_url.trim().replace(/\/+$/, "");
+    if (!trimmed) return target;
+    try {
+      const u = new URL(trimmed);
+      const rawSegs = u.pathname.split("/").filter(Boolean);
+      if (rawSegs.length > 0 && safeDecodeSegment(rawSegs[rawSegs.length - 1]).toLowerCase() === needle) {
+        const parentSegs = rawSegs.slice(0, -1);
+        const parentPath = parentSegs.length > 0 ? `/${parentSegs.join("/")}` : "";
+        return { ...target, webdav_url: `${u.origin}${parentPath}` };
+      }
+    } catch {
+      const stripped = trimmed.replace(new RegExp(`/${appId}$`, "i"), "");
+      if (stripped !== trimmed) return { ...target, webdav_url: stripped };
+    }
+    return target;
+  }
+  if (target.type === "local_dir" && target.local_dir) {
+    const trimmed = target.local_dir.trim();
+    if (!trimmed) return target;
+    const usesBackslash = trimmed.includes("\\") && !trimmed.includes("/");
+    const sep = usesBackslash ? "\\" : "/";
+    const cleaned = trimmed.replace(/[\\/]+$/, "");
+    const parts = cleaned.split(/[\\/]/);
+    if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === needle) {
+      const parentParts = parts.slice(0, -1);
+      let parent = parentParts.join(sep);
+      if (/^[A-Za-z]:$/.test(parent)) parent = `${parent}${sep}`;
+      else if (!parent) parent = sep;
+      return { ...target, local_dir: parent };
+    }
+    return target;
+  }
+  if (target.type === "s3" && target.s3_prefix) {
+    const cleaned = target.s3_prefix.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!cleaned) return target;
+    const parts = cleaned.split("/").filter(Boolean);
+    if (parts.length > 0 && parts[parts.length - 1].toLowerCase() === needle) {
+      return { ...target, s3_prefix: parts.slice(0, -1).join("/") };
+    }
+    return target;
+  }
+  return target;
+}
+function formatEffectiveSyncDir(target, rawAppId) {
+  if (!rawAppId || !rawAppId.trim()) return "";
+  const appId = normalizeAppId(rawAppId);
+  const norm = normalizeTargetRootForApp(target, appId);
+  if (norm.type === "webdav") {
+    const raw = (norm.webdav_url || "").trim().replace(/\/+$/, "");
+    if (!raw) return "";
+    try {
+      const u = new URL(raw);
+      const decodedPath = u.pathname.split("/").map((seg) => seg ? safeDecodeSegment(seg) : "").join("/").replace(/\/+$/, "");
+      return `${u.origin}${decodedPath}/${appId}`;
+    } catch {
+      return `${raw}/${appId}`;
+    }
+  }
+  if (norm.type === "local_dir") {
+    const raw = (norm.local_dir || "").trim();
+    if (!raw) return "";
+    const sep = raw.includes("\\") && !raw.includes("/") ? "\\" : "/";
+    const base = raw.replace(/[\\/]+$/, "");
+    if (/^[A-Za-z]:$/.test(base)) return `${base}${sep}${appId}`;
+    return `${base}${sep}${appId}`;
+  }
+  if (norm.type === "s3") {
+    const bucket = (norm.s3_bucket || "").trim();
+    const prefix = (norm.s3_prefix || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!bucket) return "";
+    return prefix ? `${bucket}/${prefix}/${appId}` : `${bucket}/${appId}`;
+  }
+  if (norm.type === "server_api") {
+    const raw = (norm.server_url || "").trim().replace(/\/+$/, "");
+    return raw ? `${raw} \xB7 ${appId}/` : "";
+  }
+  return "";
 }
 function normalizeRelPath(relPath) {
   const parts = (relPath || "").replace(/\\/g, "/").split("/").filter((seg) => seg.length > 0 && seg !== ".");
@@ -926,11 +1016,12 @@ function utf8ToBase64(text) {
   return btoa(bin);
 }
 var WebDavAdapter = class {
-  constructor(target, fetchFn, retry = {}, proxyOptions) {
+  constructor(target, fetchFn, retry = {}, proxyOptions, probeDir = "") {
     this.fetchFn = fetchFn;
     this.retry = retry;
     this.targetId = target.id;
     this.name = target.name;
+    this.probeDir = normalizeRelPath(probeDir);
     const rawUrl = target.webdav_url || "";
     this.baseUrl = proxyOptions === false ? normalizeWebDavBaseUrl(rawUrl) : resolveBrowserWebDavUrl(rawUrl, proxyOptions ?? {});
     const user = (target.webdav_user || "").trim();
@@ -946,6 +1037,7 @@ var WebDavAdapter = class {
   baseUrl;
   authHeader;
   name;
+  probeDir;
   knownDirs = /* @__PURE__ */ new Set();
   url(rel, trailingSlash = false) {
     const enc4 = encodeUrlPathSegments(rel);
@@ -979,15 +1071,22 @@ var WebDavAdapter = class {
   }
   async testConnection() {
     const start = Date.now();
-    const probe = `.simple-sync-probe-${Date.now().toString(36)}.tmp`;
+    const probeName = `.simple-sync-probe-${Date.now().toString(36)}.tmp`;
+    const probe = this.probeDir ? `${this.probeDir}/${probeName}` : probeName;
     let autoCreatedDir = false;
     try {
       let put = await this.req(probe, "PUT", { "Content-Type": "text/plain" }, new TextEncoder().encode("ok"));
       if (put.status === 404 || put.status === 409) {
-        const mk = await this.req("", "MKCOL", {}, void 0, true);
-        if (mk.ok || mk.status === 201 || mk.status === 405) {
+        if (this.probeDir) {
+          await this.ensureDir(this.probeDir);
           autoCreatedDir = true;
           put = await this.req(probe, "PUT", { "Content-Type": "text/plain" }, new TextEncoder().encode("ok"));
+        } else {
+          const mk = await this.req("", "MKCOL", {}, void 0, true);
+          if (mk.ok || mk.status === 201 || mk.status === 405) {
+            autoCreatedDir = true;
+            put = await this.req(probe, "PUT", { "Content-Type": "text/plain" }, new TextEncoder().encode("ok"));
+          }
         }
       }
       if (!put.ok) {
@@ -1084,6 +1183,18 @@ var WebDavAdapter = class {
     if (!resp.ok && resp.status !== 404) {
       throw await formatHttpStorageError(resp, "\u5220\u9664\u6587\u4EF6", this.name);
     }
+  }
+  async deleteDir(relDir) {
+    const dir = normalizeRelPath(relDir);
+    if (!dir) return;
+    const entries = await this.listFiles(dir);
+    if (entries.length > 0) return;
+    const resp = await this.req(dir, "DELETE", {}, void 0, true);
+    if (resp.ok || resp.status === 404 || resp.status === 405 || resp.status === 409) {
+      this.knownDirs.delete(dir);
+      return;
+    }
+    throw await formatHttpStorageError(resp, "\u5220\u9664\u7A7A\u76EE\u5F55", this.name);
   }
   async moveFile(fromRelPath, toRelPath) {
     const from = normalizeRelPath(fromRelPath);
@@ -1974,6 +2085,18 @@ var MemoryStorageAdapter = class {
     this.checkFault("delete", clean);
     this.files.delete(clean);
   }
+  async deleteDir(relDir) {
+    const dir = normalizeRelPath(relDir);
+    if (!dir) return;
+    const prefix = `${dir}/`;
+    for (const f of this.files.keys()) {
+      if (f.startsWith(prefix)) return;
+    }
+    for (const d of this.dirs) {
+      if (d !== dir && d.startsWith(prefix)) return;
+    }
+    this.dirs.delete(dir);
+  }
   async moveFile(fromRelPath, toRelPath) {
     const from = normalizeRelPath(fromRelPath);
     const to = normalizeRelPath(toRelPath);
@@ -2067,18 +2190,20 @@ function createCoreStorageAdapter(target, fetchFn, options = {}) {
       targetName: target.name
     });
   }
-  switch (target.type) {
+  const effectiveTarget = options.appId ? normalizeTargetRootForApp(target, options.appId) : target;
+  const probeDir = options.appId ? normalizeAppId(options.appId) : "";
+  switch (effectiveTarget.type) {
     case "webdav":
-      return new WebDavAdapter(target, resolvedFetch, options.retry);
+      return new WebDavAdapter(effectiveTarget, resolvedFetch, options.retry, void 0, probeDir);
     case "s3":
-      return new S3CompatibleAdapter(target, resolvedFetch, options.retry, options.now);
+      return new S3CompatibleAdapter(effectiveTarget, resolvedFetch, options.retry, options.now);
     case "server_api":
-      return new ServerApiAdapter(target, resolvedFetch, options.retry, options.serverChunkSize);
+      return new ServerApiAdapter(effectiveTarget, resolvedFetch, options.retry, options.serverChunkSize);
     default:
       throw new SyncError({
         code: "INVALID_CONFIG",
-        message: `${target.name ? `[${target.name}] ` : ""}\u6838\u5FC3\u5C42\u4E0D\u652F\u6301\u7684\u5B58\u50A8\u7C7B\u578B\uFF1A${target.type}\uFF08\u672C\u5730\u76EE\u5F55\u8BF7\u4F7F\u7528 @simple-sync-kit/node \u9002\u914D\u5668\uFF09`,
-        targetName: target.name
+        message: `${effectiveTarget.name ? `[${effectiveTarget.name}] ` : ""}\u6838\u5FC3\u5C42\u4E0D\u652F\u6301\u7684\u5B58\u50A8\u7C7B\u578B\uFF1A${effectiveTarget.type}\uFF08\u672C\u5730\u76EE\u5F55\u8BF7\u4F7F\u7528 @simple-sync-kit/node \u9002\u914D\u5668\uFF09`,
+        targetName: effectiveTarget.name
       });
   }
 }
@@ -2095,7 +2220,7 @@ var SYNC_TARGET_PRESETS = [
     defaultName: "\u575A\u679C\u4E91 WebDAV",
     provider: "jianguoyun",
     webdav_url: "https://dav.jianguoyun.com/dav/SimpleSync",
-    hint: "\u8BF7\u5728\u575A\u679C\u4E91\u300C\u8D26\u6237\u4FE1\u606F \u2192 \u5B89\u5168\u9009\u9879 \u2192 \u7B2C\u4E09\u65B9\u5E94\u7528\u7BA1\u7406\u300D\u751F\u6210\u5E94\u7528\u4E13\u7528\u5BC6\u7801\uFF08\u5207\u52FF\u586B\u5199\u767B\u5F55\u5BC6\u7801\uFF09\uFF0C\u591A\u4E2A\u5E94\u7528\u53EF\u5B89\u5168\u5171\u7528\u540C\u4E00\u540C\u6B65\u6839\u76EE\u5F55\u3002"
+    hint: "\u586B\u5199\u591A\u5E94\u7528\u901A\u7528\u7684\u540C\u6B65\u6839\u76EE\u5F55\u5373\u53EF\uFF08\u5982 https://dav.jianguoyun.com/dav/\u8F6F\u4EF6\u540C\u6B65/DAV\uFF09\uFF0C\u8F6F\u4EF6\u4F1A\u81EA\u52A8\u5728\u5176\u4E2D\u6309\u5E94\u7528\u540D\uFF08\u5982 SimpleWell / SimpleLedger\uFF09\u72EC\u7ACB\u5EFA\u76EE\u5F55\u9694\u79BB\uFF1B\u5BC6\u7801\u8BF7\u4F7F\u7528\u575A\u679C\u4E91\u7B2C\u4E09\u65B9\u5E94\u7528\u4E13\u7528\u5BC6\u7801\u3002"
   },
   {
     key: "webdav_alist",
@@ -2779,14 +2904,24 @@ async function stableHash(value, ignoreKeys = ["updated_at"]) {
 function isoNow(d) {
   return d.toISOString();
 }
-async function updateRegistry(adapter, entry, now) {
-  const existing = await readJson(adapter, REGISTRY_PATH);
-  const apps = existing && existing.apps && typeof existing.apps === "object" ? { ...existing.apps } : {};
-  const prev = apps[entry.app_id];
-  apps[entry.app_id] = { ...prev, ...entry, migrated_from: entry.migrated_from ?? prev?.migrated_from };
-  if (apps[entry.app_id].migrated_from === void 0) delete apps[entry.app_id].migrated_from;
-  const next = { schema: "simple_sync_registry_v1", updated_at: isoNow(now), apps };
-  await writeJson(adapter, REGISTRY_PATH, next);
+async function updateRegistry(adapter, entry, now, options = {}) {
+  try {
+    const existing = await readJson(adapter, REGISTRY_PATH);
+    const apps = existing && existing.apps && typeof existing.apps === "object" ? { ...existing.apps } : {};
+    for (const stale of options.removeAppIds ?? []) {
+      if (stale && stale !== entry.app_id) delete apps[stale];
+    }
+    const prev = apps[entry.app_id];
+    apps[entry.app_id] = { ...prev, ...entry, migrated_from: entry.migrated_from ?? prev?.migrated_from };
+    if (apps[entry.app_id].migrated_from === void 0) delete apps[entry.app_id].migrated_from;
+    const next = { schema: "simple_sync_registry_v1", updated_at: isoNow(now), apps };
+    await writeJson(adapter, REGISTRY_PATH, next);
+  } catch (e) {
+    if (e instanceof SyncError && (e.code === "FORBIDDEN" || e.code === "NOT_FOUND")) {
+      return;
+    }
+    throw e;
+  }
 }
 async function encodeShardFile(shard, keyB64) {
   const file = {
@@ -2831,9 +2966,26 @@ var CHECKPOINT_FLUSH_EVERY = 10;
 var JIANZHANG_PROBES = [LEGACY_JIANZHANG_PATHS.indexManifest, LEGACY_JIANZHANG_PATHS.authMembers];
 var JIANKANG_PROBES = [LEGACY_JIANKANG_PATHS.indexManifest, LEGACY_JIANKANG_PATHS.authMembers, LEGACY_JIANKANG_PATHS.manifest];
 function candidateKinds(appId) {
-  if (appId === "jianzhang") return ["jianzhang"];
-  if (appId === "jiankang") return ["jiankang"];
+  const lower = appId.toLowerCase();
+  if (lower === "jianzhang" || lower === "simpleledger") return ["jianzhang"];
+  if (lower === "jiankang" || lower === "simplewell") return ["jiankang"];
   return ["jianzhang", "jiankang"];
+}
+function legacyV2AliasPrefixes(appId) {
+  const lower = appId.toLowerCase();
+  if (lower === "simplewell") {
+    return [
+      { prefix: `${appId}/jiankang`, aliasAppId: "jiankang" },
+      { prefix: "jiankang", aliasAppId: "jiankang" }
+    ];
+  }
+  if (lower === "simpleledger") {
+    return [
+      { prefix: `${appId}/jianzhang`, aliasAppId: "jianzhang" },
+      { prefix: "jianzhang", aliasAppId: "jianzhang" }
+    ];
+  }
+  return [];
 }
 function legacyAuthPath(kind) {
   if (kind === "jianzhang") return LEGACY_JIANZHANG_PATHS.authMembers;
@@ -2844,6 +2996,29 @@ function legacyIndexPath(kind) {
   if (kind === "jianzhang") return LEGACY_JIANZHANG_PATHS.indexManifest;
   if (kind === "jiankang") return LEGACY_JIANKANG_PATHS.indexManifest;
   return null;
+}
+function joinPrefix(prefix, rel) {
+  const p = prefix ? normalizeRelPath(prefix) : "";
+  const r = rel ? normalizeRelPath(rel) : "";
+  if (!p) return r;
+  if (!r) return p;
+  if (r === p || r.startsWith(`${p}/`)) return r;
+  return `${p}/${r}`;
+}
+function resolveV2SourcePath(sourcePrefix, srcAppId, storedPath) {
+  const clean = normalizeRelPath(storedPath);
+  const srcClean = normalizeRelPath(sourcePrefix);
+  if (clean.startsWith(`${srcClean}/`)) return clean;
+  const appPrefix = `${normalizeAppId(srcAppId)}/`;
+  const inner = clean.startsWith(appPrefix) ? clean.slice(appPrefix.length) : clean;
+  return `${srcClean}/${inner}`;
+}
+function isProtectedV2Path(relPath, paths) {
+  const p = normalizeRelPath(relPath);
+  if (p === paths.manifest || p === paths.authMembers || p === paths.appSettings || p === paths.secretsEnc || p === paths.indexManifest || p === paths.migrationCheckpoint || p === REGISTRY_PATH) {
+    return true;
+  }
+  return p.startsWith(`${paths.shardsDir}/`) || p.startsWith(`${paths.vaultsDir}/`) || p.startsWith(`${paths.snapshotsDir}/`);
 }
 function normalizeAuth(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -2880,37 +3055,75 @@ var SimpleSyncMigrator = class {
       return {
         migrated: true,
         kind: manifest.migration?.from_layout ?? "none",
+        source_prefix: manifest.migration?.legacy_source_prefix ?? "",
         manifest,
         legacy_paths: []
       };
     }
-    for (const kind of candidateKinds(appId)) {
-      const probes = kind === "jianzhang" ? JIANZHANG_PROBES : JIANKANG_PROBES;
-      const found = [];
-      for (const p of probes) {
-        const bytes = await adapter.getFile(p);
-        if (!bytes) continue;
-        if (p === LEGACY_JIANKANG_PATHS.manifest) {
-          const parsed = parseJsonBytes(bytes);
-          if (!parsed || parsed.schema === "simple_sync_manifest_v2") continue;
-        }
-        found.push(p);
+    for (const alias of legacyV2AliasPrefixes(appId)) {
+      const aliasManifestPath = `${alias.prefix}/manifest.json`;
+      const aliasManifest = await readJson(adapter, aliasManifestPath);
+      if (isV2Manifest(aliasManifest)) {
+        return {
+          migrated: false,
+          kind: "v2_rename",
+          source_prefix: alias.prefix,
+          manifest: aliasManifest,
+          legacy_paths: [aliasManifestPath]
+        };
       }
-      if (found.length > 0) return { migrated: false, kind, manifest: null, legacy_paths: found };
+      const aliasCheckpointPath = `${alias.prefix}/index/migration_checkpoint.json`;
+      if (await adapter.getFile(aliasCheckpointPath)) {
+        return {
+          migrated: false,
+          kind: "v2_rename",
+          source_prefix: alias.prefix,
+          manifest: null,
+          legacy_paths: [aliasCheckpointPath]
+        };
+      }
     }
-    return { migrated: false, kind: "none", manifest: null, legacy_paths: [] };
+    const prefixes = [appId, ""];
+    for (const prefix of prefixes) {
+      for (const kind of candidateKinds(appId)) {
+        const probes = kind === "jianzhang" ? JIANZHANG_PROBES : JIANKANG_PROBES;
+        const found = [];
+        for (const rel of probes) {
+          const p = joinPrefix(prefix, rel);
+          const bytes = await adapter.getFile(p);
+          if (!bytes) continue;
+          if (rel === LEGACY_JIANKANG_PATHS.manifest) {
+            const parsed = parseJsonBytes(bytes);
+            if (!parsed || parsed.schema === "simple_sync_manifest_v2") continue;
+          }
+          found.push(p);
+        }
+        if (found.length > 0) {
+          return { migrated: false, kind, source_prefix: prefix, manifest: null, legacy_paths: found };
+        }
+      }
+    }
+    return { migrated: false, kind: "none", source_prefix: "", manifest: null, legacy_paths: [] };
   }
-  /** Prefer `<app_id>/config/auth_members.enc.json`; fall back to the legacy path (dual-read). */
+  /** Prefer `<app_id>/config/auth_members.enc.json`; fall back through transitional v2 and legacy v1 paths. */
   async readAuthWithLegacyFallback(adapter, rawAppId) {
     const appId = normalizeAppId(rawAppId);
     const paths = buildAppSyncPaths(appId);
     const v2 = normalizeAuth(await readJson(adapter, paths.authMembers));
     if (v2) return { snapshot: v2, source: "v2", path: paths.authMembers };
-    for (const kind of candidateKinds(appId)) {
-      const p = legacyAuthPath(kind);
-      if (!p) continue;
-      const legacy = normalizeAuth(await readJson(adapter, p));
-      if (legacy) return { snapshot: legacy, source: kind, path: p };
+    for (const alias of legacyV2AliasPrefixes(appId)) {
+      const p = `${alias.prefix}/config/auth_members.enc.json`;
+      const aliased = normalizeAuth(await readJson(adapter, p));
+      if (aliased) return { snapshot: aliased, source: "v2_rename", path: p };
+    }
+    for (const prefix of [appId, ""]) {
+      for (const kind of candidateKinds(appId)) {
+        const rel = legacyAuthPath(kind);
+        if (!rel) continue;
+        const p = joinPrefix(prefix, rel);
+        const legacy = normalizeAuth(await readJson(adapter, p));
+        if (legacy) return { snapshot: legacy, source: kind, path: p };
+      }
     }
     return { snapshot: null, source: "none" };
   }
@@ -2921,17 +3134,21 @@ var SimpleSyncMigrator = class {
     const appId = normalizeAppId(params.appId ?? params.delegate.appId);
     const now = params.now ?? this.nowFn();
     const detection = await this.detectLegacyLayout(params.adapter, appId);
-    const ctx = (kind) => ({
+    const ctx = (kind, sourcePrefix) => ({
       adapter: params.adapter,
       delegate: params.delegate,
       appId,
       paths: buildAppSyncPaths(appId),
       kind,
+      sourcePrefix,
       now,
       privacyMode: params.privacyMode ?? "plain_vault_enc_auth"
     });
     if (detection.migrated && detection.manifest) {
-      return this.sweepGracePeriod(ctx(detection.manifest.migration?.from_layout ?? "none"), detection.manifest);
+      return this.sweepGracePeriod(
+        ctx(detection.manifest.migration?.from_layout ?? "none", detection.manifest.migration?.legacy_source_prefix ?? ""),
+        detection.manifest
+      );
     }
     if (detection.kind === "none") {
       return {
@@ -2947,17 +3164,246 @@ var SimpleSyncMigrator = class {
         message: "\u672A\u53D1\u73B0\u65E7\u7248\u76EE\u5F55\uFF0C\u65E0\u9700\u8FC1\u79FB"
       };
     }
-    return this.runMigration(ctx(detection.kind), params.graceDays ?? this.graceDays);
+    if (detection.kind === "v2_rename") {
+      return this.runV2NamespaceMigration(
+        ctx("v2_rename", detection.source_prefix ?? ""),
+        detection.manifest,
+        params.graceDays ?? this.graceDays
+      );
+    }
+    return this.runMigration(ctx(detection.kind, detection.source_prefix ?? ""), params.graceDays ?? this.graceDays);
   }
-  async runMigration(ctx, graceDays) {
-    const { adapter, delegate, paths, appId, kind, now } = ctx;
+  // ============================================================
+  // Phase 2A - seamless v2 namespace migration (e.g. `SimpleWell/jiankang/` -> `SimpleWell/`)
+  // ============================================================
+  async runV2NamespaceMigration(ctx, srcManifest, graceDays) {
+    const { adapter, delegate, paths, appId, sourcePrefix, now } = ctx;
+    const srcAppId = normalizeAppId(srcManifest?.app_id ?? sourcePrefix.split("/").pop() ?? appId);
+    const outerPrefix = sourcePrefix.includes("/") ? sourcePrefix.slice(0, sourcePrefix.lastIndexOf("/")) : "";
     let checkpoint = await readJson(adapter, paths.migrationCheckpoint);
-    const resumed = !!checkpoint && checkpoint.schema === "simple_sync_migration_checkpoint_v1" && checkpoint.from_layout === kind;
+    const resumed = !!checkpoint && checkpoint.schema === "simple_sync_migration_checkpoint_v1" && checkpoint.from_layout === "v2_rename" && checkpoint.source_prefix === sourcePrefix;
+    if (!resumed || !checkpoint) {
+      checkpoint = {
+        schema: "simple_sync_migration_checkpoint_v1",
+        app_id: appId,
+        from_layout: "v2_rename",
+        source_prefix: sourcePrefix,
+        started_at: isoNow(now),
+        updated_at: isoNow(now),
+        auth_migrated: false,
+        settings_migrated: false,
+        migrated_legacy_shards: [],
+        migrated_attachment_ids: [],
+        moved_count: 0,
+        copied_count: 0,
+        legacy_paths_discovered: []
+      };
+    }
+    const cp = checkpoint;
+    const saveCheckpoint = async () => {
+      cp.updated_at = isoNow(this.nowFn());
+      await writeJson(adapter, paths.migrationCheckpoint, cp);
+    };
+    const sourceCleanupFiles = /* @__PURE__ */ new Set([
+      `${sourcePrefix}/manifest.json`,
+      `${sourcePrefix}/config/auth_members.enc.json`,
+      `${sourcePrefix}/config/app_settings.json`,
+      `${sourcePrefix}/config/secrets.enc.json`,
+      `${sourcePrefix}/config/sync_targets.enc.json`,
+      `${sourcePrefix}/config/recognition_providers.enc.json`,
+      `${sourcePrefix}/index/index_manifest.json`,
+      `${sourcePrefix}/index/migration_checkpoint.json`
+    ]);
+    if (!cp.auth_migrated) {
+      const auth = normalizeAuth(await readJson(adapter, `${sourcePrefix}/config/auth_members.enc.json`));
+      if (auth) {
+        const existing = normalizeAuth(await readJson(adapter, paths.authMembers));
+        if (!existing) await writeJson(adapter, paths.authMembers, { ...auth, schema: "simple_sync_auth_v2" });
+        await delegate.mergeAuthSnapshot(auth);
+      }
+      cp.auth_migrated = true;
+      await saveCheckpoint();
+    }
+    if (!cp.settings_migrated) {
+      const settingsBytes = await adapter.getFile(`${sourcePrefix}/config/app_settings.json`);
+      const settings = parseJsonBytes(settingsBytes);
+      if (settingsBytes && settings) {
+        if (!await adapter.getFile(paths.appSettings)) {
+          await writeBytes(adapter, paths.appSettings, settingsBytes, "application/json");
+        }
+        await delegate.mergeAppSettings?.(settings);
+      }
+      const secretsBytes = await adapter.getFile(`${sourcePrefix}/config/secrets.enc.json`);
+      if (secretsBytes && !await adapter.getFile(paths.secretsEnc)) {
+        await writeBytes(adapter, paths.secretsEnc, secretsBytes, "application/json");
+      }
+      cp.settings_migrated = true;
+      await saveCheckpoint();
+    }
+    const srcIndex = await readJson(adapter, `${sourcePrefix}/index/index_manifest.json`);
+    const migratedShardPaths = [];
+    const migratedShardHashes = {};
+    const keys = delegate.getUnlockedKeys();
+    if (srcIndex && Array.isArray(srcIndex.shards)) {
+      for (const storedShardPath of srcIndex.shards) {
+        const srcPath = resolveV2SourcePath(sourcePrefix, srcAppId, storedShardPath);
+        sourceCleanupFiles.add(srcPath);
+        const bytes = await adapter.getFile(srcPath);
+        if (!bytes) continue;
+        let decoded = null;
+        try {
+          decoded = await decodeShardFile(bytes, keys?.umkB64 ?? null);
+        } catch {
+          decoded = null;
+        }
+        if (decoded) {
+          if (!cp.migrated_legacy_shards.includes(srcPath)) {
+            await delegate.mergeScopeShard(decoded);
+            cp.migrated_legacy_shards.push(srcPath);
+          }
+          const destPath = paths.shardPath(decoded.scope_id, decoded.device_id);
+          if (decoded.device_id !== delegate.deviceId) {
+            await writeBytes(adapter, destPath, bytes, "application/json");
+            if (!migratedShardPaths.includes(destPath)) migratedShardPaths.push(destPath);
+            migratedShardHashes[destPath] = decoded.content_hash;
+          }
+        } else {
+          const relInner = srcPath.startsWith(`${sourcePrefix}/`) ? srcPath.slice(sourcePrefix.length + 1) : srcPath;
+          const destPath = `${paths.root}/${relInner}`;
+          await writeBytes(adapter, destPath, bytes, "application/json");
+          if (!migratedShardPaths.includes(destPath)) migratedShardPaths.push(destPath);
+          const storedHash = srcIndex.shard_hashes?.[storedShardPath];
+          if (storedHash) migratedShardHashes[destPath] = storedHash;
+        }
+      }
+    }
+    await saveCheckpoint();
+    const newAttachments = {};
+    const srcAtts = srcIndex?.attachments && typeof srcIndex.attachments === "object" ? srcIndex.attachments : {};
+    let sinceFlush = 0;
+    for (const [attId, att] of Object.entries(srcAtts)) {
+      if (!att || typeof att.rel_path !== "string" || !att.rel_path) continue;
+      const cleanRel = stripVaultsPrefix(att.rel_path).replace(/\.(jkenc|ssenc)$/i, "");
+      const encrypted = Boolean(att.encrypted) || /\.(jkenc|ssenc)$/i.test(att.rel_path);
+      const oldPath = `${sourcePrefix}/vaults/${cleanRel}${encrypted && !cleanRel.endsWith(".ssenc") ? ".ssenc" : ""}`;
+      const newPath = paths.vaultPath(cleanRel, encrypted);
+      newAttachments[attId] = {
+        att_id: attId,
+        rel_path: cleanRel,
+        sha256: att.sha256 ?? "",
+        encrypted,
+        size: att.size ?? 0,
+        updated_at: att.updated_at
+      };
+      if (cp.migrated_attachment_ids.includes(attId)) continue;
+      const r = await this.relocateFile(adapter, oldPath, newPath);
+      if (r === "moved" || r === "in_place") cp.moved_count++;
+      else if (r === "copied") {
+        cp.copied_count++;
+        sourceCleanupFiles.add(oldPath);
+      }
+      cp.migrated_attachment_ids.push(attId);
+      if (++sinceFlush >= CHECKPOINT_FLUSH_EVERY) {
+        sinceFlush = 0;
+        await saveCheckpoint();
+      }
+    }
+    await saveCheckpoint();
+    await this.relocateSubtreeBestEffort(adapter, `${sourcePrefix}/snapshots`, paths.snapshotsDir, sourceCleanupFiles);
+    await this.writeNewLayoutIndex(ctx, newAttachments, migratedShardPaths, migratedShardHashes);
+    const origMig = srcManifest?.migration;
+    const carriedFromLayout = origMig && origMig.from_layout !== "none" && origMig.from_layout !== "v2_rename" ? origMig.from_layout : "v2_rename";
+    await updateRegistry(
+      adapter,
+      {
+        app_id: appId,
+        app_name: delegate.appName,
+        layout_version: SIMPLE_SYNC_LAYOUT_VERSION,
+        updated_at: isoNow(now),
+        migrated_from: carriedFromLayout
+      },
+      now,
+      { removeAppIds: srcAppId !== appId ? [srcAppId] : [] }
+    );
+    const carriedLegacySnapshot = (origMig?.legacy_paths_snapshot ?? []).map((p) => joinPrefix(outerPrefix, p)).filter((p) => !isProtectedV2Path(p, paths));
+    const record = {
+      from_layout: carriedFromLayout,
+      legacy_source_prefix: origMig?.legacy_source_prefix ?? outerPrefix,
+      started_at: origMig?.started_at ?? cp.started_at,
+      completed_at: isoNow(this.nowFn()),
+      grace_until: origMig?.grace_until ?? isoNow(new Date(now.getTime() + graceDays * DAY_MS)),
+      legacy_cleaned_at: origMig?.legacy_cleaned_at,
+      migrated_shards: cp.migrated_legacy_shards.length,
+      migrated_attachments_moved: cp.moved_count,
+      migrated_attachments_copied: cp.copied_count,
+      legacy_paths_snapshot: carriedLegacySnapshot,
+      last_legacy_index_hash: origMig?.last_legacy_index_hash
+    };
+    const manifest = {
+      schema: "simple_sync_manifest_v2",
+      app_id: appId,
+      app_name: delegate.appName,
+      app_version: delegate.appVersion,
+      layout_version: SIMPLE_SYNC_LAYOUT_VERSION,
+      protocol_version: SIMPLE_SYNC_PROTOCOL_VERSION,
+      min_compatible_client_protocol: SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL,
+      db_schema_version: delegate.dbSchemaVersion,
+      privacy_mode: ctx.privacyMode,
+      last_device_id: delegate.deviceId,
+      updated_at: isoNow(now),
+      migration: record
+    };
+    await writeJson(adapter, paths.manifest, manifest);
+    try {
+      await adapter.deleteFile(paths.migrationCheckpoint);
+    } catch (e) {
+      if (isPropagatedError(e)) throw e;
+    }
+    for (const oldFile of sourceCleanupFiles) {
+      if (isProtectedV2Path(oldFile, paths)) continue;
+      try {
+        await adapter.deleteFile(oldFile);
+      } catch (e) {
+        if (isPropagatedError(e)) throw e;
+      }
+    }
+    if (outerPrefix === appId) {
+      try {
+        await adapter.deleteFile(`${appId}/${REGISTRY_PATH}`);
+      } catch (e) {
+        if (isPropagatedError(e)) throw e;
+      }
+      await this.pruneEmptyDirTree(adapter, `${appId}/.simple-sync`);
+    }
+    await this.pruneEmptyDirTree(adapter, sourcePrefix);
+    await delegate.persistLocalState?.();
+    return {
+      detected: "v2_rename",
+      migrated: true,
+      resumed,
+      grace_sweep_merged: 0,
+      migrated_shards: record.migrated_shards,
+      attachments_moved: record.migrated_attachments_moved,
+      attachments_copied: record.migrated_attachments_copied,
+      legacy_cleanup_eligible: false,
+      legacy_cleaned: false,
+      grace_until: record.grace_until,
+      message: `\u5DF2\u5C06\u76EE\u5F55\u89C4\u8303\u5316\u8FC1\u79FB\u81F3 ${appId}/\uFF08\u5206\u7247 ${record.migrated_shards}\uFF0C\u9644\u4EF6\u642C\u8FC1 ${record.migrated_attachments_moved} / \u590D\u5236 ${record.migrated_attachments_copied}\uFF09`
+    };
+  }
+  // ============================================================
+  // Phase 2B - legacy v1 -> unified v2 migration (in-place or root)
+  // ============================================================
+  async runMigration(ctx, graceDays) {
+    const { adapter, delegate, paths, appId, kind, sourcePrefix, now } = ctx;
+    let checkpoint = await readJson(adapter, paths.migrationCheckpoint);
+    const resumed = !!checkpoint && checkpoint.schema === "simple_sync_migration_checkpoint_v1" && checkpoint.from_layout === kind && (checkpoint.source_prefix ?? "") === sourcePrefix;
     if (!resumed || !checkpoint) {
       checkpoint = {
         schema: "simple_sync_migration_checkpoint_v1",
         app_id: appId,
         from_layout: kind,
+        source_prefix: sourcePrefix,
         started_at: isoNow(now),
         updated_at: isoNow(now),
         auth_migrated: false,
@@ -2975,13 +3421,15 @@ var SimpleSyncMigrator = class {
       await writeJson(adapter, paths.migrationCheckpoint, cp);
     };
     const discovered = new Set(cp.legacy_paths_discovered);
-    const indexPath = legacyIndexPath(kind);
+    const indexRel = legacyIndexPath(kind);
+    const indexPath = indexRel ? joinPrefix(sourcePrefix, indexRel) : null;
     const indexBytes = indexPath ? await adapter.getFile(indexPath) : null;
     const legacyIndex = parseJsonBytes(indexBytes) ?? {};
     const legacyIndexHash = indexBytes ? await sha256Hex(indexBytes) : void 0;
     if (indexPath && indexBytes) discovered.add(indexPath);
     if (!cp.auth_migrated) {
-      const authPath = legacyAuthPath(kind);
+      const authRel = legacyAuthPath(kind);
+      const authPath = authRel ? joinPrefix(sourcePrefix, authRel) : null;
       const auth = authPath ? normalizeAuth(await readJson(adapter, authPath)) : null;
       if (auth && authPath) {
         discovered.add(authPath);
@@ -2995,31 +3443,35 @@ var SimpleSyncMigrator = class {
     }
     if (!cp.settings_migrated) {
       if (kind === "jiankang") {
-        const settingsBytes = await adapter.getFile(LEGACY_JIANKANG_PATHS.appSettings);
+        const legacySettingsPath = joinPrefix(sourcePrefix, LEGACY_JIANKANG_PATHS.appSettings);
+        const settingsBytes = await adapter.getFile(legacySettingsPath);
         const settings = parseJsonBytes(settingsBytes);
         if (settingsBytes && settings) {
-          discovered.add(LEGACY_JIANKANG_PATHS.appSettings);
-          if (!await adapter.getFile(paths.appSettings)) {
+          if (!isProtectedV2Path(legacySettingsPath, paths)) discovered.add(legacySettingsPath);
+          if (legacySettingsPath !== paths.appSettings && !await adapter.getFile(paths.appSettings)) {
             await writeBytes(adapter, paths.appSettings, settingsBytes, "application/json");
           }
           await delegate.mergeAppSettings?.(settings);
         }
         const blobMap = [
-          [LEGACY_JIANKANG_PATHS.syncTargetsEnc, `${appId}/config/sync_targets.enc.json`],
-          [LEGACY_JIANKANG_PATHS.recognitionProvidersEnc, `${appId}/config/recognition_providers.enc.json`]
+          [joinPrefix(sourcePrefix, LEGACY_JIANKANG_PATHS.syncTargetsEnc), `${appId}/config/sync_targets.enc.json`],
+          [
+            joinPrefix(sourcePrefix, LEGACY_JIANKANG_PATHS.recognitionProvidersEnc),
+            `${appId}/config/recognition_providers.enc.json`
+          ]
         ];
         for (const [from, to] of blobMap) {
           const bytes = await adapter.getFile(from);
           if (!bytes) continue;
-          discovered.add(from);
-          if (!await adapter.getFile(to)) await writeBytes(adapter, to, bytes, "application/json");
+          if (!isProtectedV2Path(from, paths)) discovered.add(from);
+          if (from !== to && !await adapter.getFile(to)) await writeBytes(adapter, to, bytes, "application/json");
         }
       }
       cp.settings_migrated = true;
       cp.legacy_paths_discovered = [...discovered];
       await saveCheckpoint();
     }
-    const shardPaths = await this.discoverLegacyShards(adapter, kind, legacyIndex);
+    const shardPaths = await this.discoverLegacyShards(adapter, kind, legacyIndex, sourcePrefix);
     await this.migrateShards(ctx, shardPaths, cp.migrated_legacy_shards, false, async (p, merged) => {
       if (merged) discovered.add(p);
       cp.legacy_paths_discovered = [...discovered];
@@ -3040,10 +3492,14 @@ var SimpleSyncMigrator = class {
       },
       now
     );
-    if (kind === "jiankang") await this.bumpLegacyJiankangManifest(adapter);
-    const legacySnapshot = [...discovered].filter((p) => p !== LEGACY_JIANKANG_PATHS.manifest);
+    if (kind === "jiankang" && joinPrefix(sourcePrefix, LEGACY_JIANKANG_PATHS.manifest) !== paths.manifest) {
+      await this.bumpLegacyJiankangManifest(adapter, sourcePrefix);
+    }
+    const legacyManifestPath = joinPrefix(sourcePrefix, LEGACY_JIANKANG_PATHS.manifest);
+    const legacySnapshot = [...discovered].filter((p) => p !== legacyManifestPath && !isProtectedV2Path(p, paths));
     const record = {
       from_layout: kind,
+      legacy_source_prefix: sourcePrefix,
       started_at: cp.started_at,
       completed_at: isoNow(this.nowFn()),
       grace_until: isoNow(new Date(now.getTime() + graceDays * DAY_MS)),
@@ -3085,19 +3541,23 @@ var SimpleSyncMigrator = class {
       legacy_cleanup_eligible: false,
       legacy_cleaned: false,
       grace_until: record.grace_until,
-      message: `\u5DF2\u81EA\u52A8\u8FC1\u79FB\u81F3\u7EDF\u4E00\u76EE\u5F55 v2\uFF08\u5206\u7247 ${record.migrated_shards}\uFF0C\u9644\u4EF6\u642C\u8FC1 ${record.migrated_attachments_moved} / \u590D\u5236 ${record.migrated_attachments_copied}\uFF09`
+      message: `\u5DF2\u81EA\u52A8\u8FC1\u79FB\u81F3\u7EDF\u4E00\u76EE\u5F55 v2\uFF08${appId}/ \xB7 \u5206\u7247 ${record.migrated_shards}\uFF0C\u9644\u4EF6\u642C\u8FC1 ${record.migrated_attachments_moved} / \u590D\u5236 ${record.migrated_attachments_copied}\uFF09`
     };
   }
-  async discoverLegacyShards(adapter, kind, index) {
+  async discoverLegacyShards(adapter, kind, index, sourcePrefix) {
     const out = /* @__PURE__ */ new Set();
     if (Array.isArray(index.shards)) {
-      for (const s of index.shards) if (typeof s === "string" && s) out.add(normalizeRelPath(s));
+      for (const s of index.shards) {
+        if (typeof s === "string" && s) out.add(joinPrefix(sourcePrefix, s));
+      }
     }
     if (kind === "jianzhang" && adapter.listFiles) {
       try {
-        for (const e of await adapter.listFiles("")) {
+        for (const e of await adapter.listFiles(sourcePrefix)) {
           if (e.isDir) continue;
-          if (LEGACY_JIANZHANG_PATHS.shardSuffixes.some((suf) => e.path.endsWith(suf))) out.add(normalizeRelPath(e.path));
+          if (LEGACY_JIANZHANG_PATHS.shardSuffixes.some((suf) => e.path.endsWith(suf))) {
+            out.add(normalizeRelPath(e.path));
+          }
         }
       } catch (e) {
         if (isPropagatedError(e)) throw e;
@@ -3207,18 +3667,18 @@ var SimpleSyncMigrator = class {
     });
   }
   async migrateAttachments(ctx, legacyIndex, cp, out, discovered, save) {
-    const { adapter, paths } = ctx;
+    const { adapter, paths, sourcePrefix } = ctx;
     const entries = legacyIndex.attachments && typeof legacyIndex.attachments === "object" ? legacyIndex.attachments : {};
     let sinceFlush = 0;
     for (const [attId, att] of Object.entries(entries)) {
       if (!att || typeof att.rel_path !== "string" || !att.rel_path) continue;
-      const mapped = this.mapAttachment(paths, attId, att);
+      const mapped = this.mapAttachment(paths, sourcePrefix, attId, att);
       out[attId] = mapped.entry;
       if (cp.migrated_attachment_ids.includes(attId)) continue;
       const result = await this.relocateFile(adapter, mapped.oldPath, mapped.newPath);
-      if (result === "moved") cp.moved_count++;
+      if (result === "moved" || result === "in_place") cp.moved_count++;
       else if (result === "copied") cp.copied_count++;
-      if (result === "copied") discovered.add(mapped.oldPath);
+      if (result === "copied" && !isProtectedV2Path(mapped.oldPath, paths)) discovered.add(mapped.oldPath);
       cp.migrated_attachment_ids.push(attId);
       cp.legacy_paths_discovered = [...discovered];
       if (++sinceFlush >= CHECKPOINT_FLUSH_EVERY) {
@@ -3228,9 +3688,10 @@ var SimpleSyncMigrator = class {
     }
     await save();
   }
-  mapAttachment(paths, attId, att) {
-    const oldPath = normalizeRelPath(att.rel_path);
-    const vaultRel = stripVaultsPrefix(oldPath);
+  mapAttachment(paths, sourcePrefix, attId, att) {
+    const rawRel = normalizeRelPath(att.rel_path);
+    const oldPath = joinPrefix(sourcePrefix, rawRel);
+    const vaultRel = stripVaultsPrefix(rawRel);
     const encrypted = Boolean(att.encrypted) || /\.(jkenc|ssenc)$/i.test(vaultRel);
     const cleanRel = vaultRel.replace(/\.(jkenc|ssenc)$/i, "");
     const newPath = paths.vaultPath(cleanRel, encrypted);
@@ -3247,33 +3708,103 @@ var SimpleSyncMigrator = class {
       }
     };
   }
-  /** Move preferred; copy fallback. Resume-safe: if the source is gone but destination exists, treat as moved. */
+  /** Move preferred; copy fallback; in-place zero-op when `from === to`. */
   async relocateFile(adapter, from, to) {
-    if (from === to) return "missing";
-    const dir = dirnameOf(to);
+    const cleanFrom = normalizeRelPath(from);
+    const cleanTo = normalizeRelPath(to);
+    if (cleanFrom === cleanTo) {
+      return await adapter.getFile(cleanTo) ? "in_place" : "missing";
+    }
+    const dir = dirnameOf(cleanTo);
     if (dir) await adapter.ensureDir(dir);
     if (adapter.moveFile) {
       try {
-        if (await adapter.moveFile(from, to)) return "moved";
+        if (await adapter.moveFile(cleanFrom, cleanTo)) return "moved";
       } catch (e) {
         if (isPropagatedError(e)) throw e;
       }
     }
-    const data = await adapter.getFile(from);
-    if (!data) return await adapter.getFile(to) ? "moved" : "missing";
-    await adapter.putFile(to, data, "application/octet-stream");
+    const data = await adapter.getFile(cleanFrom);
+    if (!data) return await adapter.getFile(cleanTo) ? "moved" : "missing";
+    await adapter.putFile(cleanTo, data, "application/octet-stream");
     return "copied";
   }
-  async writeNewLayoutIndex(ctx, attachments) {
+  async relocateSubtreeBestEffort(adapter, fromDir, toDir, cleanupFiles) {
+    if (!adapter.listFiles) return;
+    const queue = [normalizeRelPath(fromDir)];
+    const visited = /* @__PURE__ */ new Set();
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (!cur || visited.has(cur)) continue;
+      visited.add(cur);
+      let entries;
+      try {
+        entries = await adapter.listFiles(cur);
+      } catch (e) {
+        if (isPropagatedError(e)) throw e;
+        continue;
+      }
+      for (const ent of entries) {
+        const p = normalizeRelPath(ent.path);
+        if (ent.isDir) {
+          queue.push(p);
+          continue;
+        }
+        const suffix = p.startsWith(`${fromDir}/`) ? p.slice(fromDir.length + 1) : p;
+        const dest = `${toDir}/${suffix}`;
+        const r = await this.relocateFile(adapter, p, dest);
+        if (r === "copied") cleanupFiles.add(p);
+      }
+    }
+  }
+  async pruneEmptyDirTree(adapter, rootDir) {
+    if (!adapter.deleteDir) return;
+    const cleanRoot = normalizeRelPath(rootDir);
+    if (!cleanRoot) return;
+    const dirsToPrune = [cleanRoot];
+    if (adapter.listFiles) {
+      const queue = [cleanRoot];
+      const visited = /* @__PURE__ */ new Set([cleanRoot]);
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        let entries;
+        try {
+          entries = await adapter.listFiles(cur);
+        } catch (e) {
+          if (isPropagatedError(e)) throw e;
+          continue;
+        }
+        for (const ent of entries) {
+          if (!ent.isDir) continue;
+          const p = normalizeRelPath(ent.path);
+          if (p && !visited.has(p)) {
+            visited.add(p);
+            dirsToPrune.push(p);
+            queue.push(p);
+          }
+        }
+      }
+    }
+    dirsToPrune.sort((a, b) => b.split("/").length - a.split("/").length || b.length - a.length);
+    for (const dir of dirsToPrune) {
+      try {
+        await adapter.deleteDir(dir);
+      } catch (e) {
+        if (isPropagatedError(e)) throw e;
+      }
+    }
+  }
+  async writeNewLayoutIndex(ctx, attachments, extraShards = [], extraShardHashes = {}) {
     const { adapter, delegate, paths, appId, now } = ctx;
     const existing = await readJson(adapter, paths.indexManifest);
+    const mergedShards = /* @__PURE__ */ new Set([...Array.isArray(existing?.shards) ? existing.shards : [], ...extraShards]);
     const index = {
       schema: "simple_sync_index_v2",
       app_id: appId,
       protocol_version: SIMPLE_SYNC_PROTOCOL_VERSION,
       updated_at: isoNow(now),
-      shards: Array.isArray(existing?.shards) ? [...existing.shards] : [],
-      shard_hashes: { ...existing?.shard_hashes ?? {} },
+      shards: [...mergedShards],
+      shard_hashes: { ...existing?.shard_hashes ?? {}, ...extraShardHashes },
       attachments: { ...existing?.attachments ?? {}, ...attachments }
     };
     const scopes = await delegate.listSyncScopes();
@@ -3294,12 +3825,13 @@ var SimpleSyncMigrator = class {
     await writeJson(adapter, paths.indexManifest, index);
     return index;
   }
-  async bumpLegacyJiankangManifest(adapter) {
-    const legacy = await readJson(adapter, LEGACY_JIANKANG_PATHS.manifest);
+  async bumpLegacyJiankangManifest(adapter, sourcePrefix) {
+    const p = joinPrefix(sourcePrefix, LEGACY_JIANKANG_PATHS.manifest);
+    const legacy = await readJson(adapter, p);
     if (!legacy || legacy.schema === "simple_sync_manifest_v2") return;
     const current = typeof legacy.min_compatible_client_protocol === "number" ? legacy.min_compatible_client_protocol : 0;
     if (current >= LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL) return;
-    await writeJson(adapter, LEGACY_JIANKANG_PATHS.manifest, {
+    await writeJson(adapter, p, {
       ...legacy,
       min_compatible_client_protocol: LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL
     });
@@ -3308,7 +3840,7 @@ var SimpleSyncMigrator = class {
   // Phase 3 - grace period sweep
   // ============================================================
   async sweepGracePeriod(ctx, manifest) {
-    const { adapter, delegate, paths, now, appId } = ctx;
+    const { adapter, delegate, paths, now, appId, sourcePrefix } = ctx;
     const mig = manifest.migration;
     const base = {
       detected: mig?.from_layout ?? "none",
@@ -3323,26 +3855,28 @@ var SimpleSyncMigrator = class {
       grace_until: mig?.grace_until,
       message: "\u5DF2\u662F\u7EDF\u4E00\u76EE\u5F55 v2"
     };
-    if (!mig || mig.from_layout === "none" || mig.legacy_cleaned_at) return base;
+    if (!mig || mig.from_layout === "none" || mig.from_layout === "v2_rename" || mig.legacy_cleaned_at) return base;
     const graceEnd = Date.parse(mig.grace_until);
     if (Number.isFinite(graceEnd) && now.getTime() >= graceEnd) {
       return { ...base, legacy_cleanup_eligible: true, message: "\u5BBD\u9650\u671F\u5DF2\u8FC7\uFF0C\u53EF\u5B89\u5168\u6E05\u7406\u65E7\u7248\u6587\u4EF6" };
     }
     const kind = mig.from_layout;
-    const indexPath = legacyIndexPath(kind);
-    if (!indexPath) return base;
+    const indexRel = legacyIndexPath(kind);
+    if (!indexRel) return base;
+    const indexPath = joinPrefix(sourcePrefix, indexRel);
     const indexBytes = await adapter.getFile(indexPath);
     if (!indexBytes) return base;
     const hash = await sha256Hex(indexBytes);
     if (hash === mig.last_legacy_index_hash) return base;
     const legacyIndex = parseJsonBytes(indexBytes) ?? {};
     let merged = 0;
-    const authPath = legacyAuthPath(kind);
+    const authRel = legacyAuthPath(kind);
+    const authPath = authRel ? joinPrefix(sourcePrefix, authRel) : null;
     const auth = authPath ? normalizeAuth(await readJson(adapter, authPath)) : null;
     if (auth) {
       merged += Number(await delegate.mergeAuthSnapshot(auth)) || 0;
     }
-    const shardPaths = await this.discoverLegacyShards(adapter, kind, legacyIndex);
+    const shardPaths = await this.discoverLegacyShards(adapter, kind, legacyIndex, sourcePrefix);
     const res = await this.migrateShards(ctx, shardPaths, [], true);
     merged += res.merged;
     const existingIndex = await readJson(adapter, paths.indexManifest);
@@ -3352,9 +3886,9 @@ var SimpleSyncMigrator = class {
     const entries = legacyIndex.attachments && typeof legacyIndex.attachments === "object" ? legacyIndex.attachments : {};
     for (const [attId, att] of Object.entries(entries)) {
       if (!att || typeof att.rel_path !== "string" || !att.rel_path || newAtts[attId]) continue;
-      const mapped = this.mapAttachment(paths, attId, att);
+      const mapped = this.mapAttachment(paths, sourcePrefix, attId, att);
       const r = await this.relocateFile(adapter, mapped.oldPath, mapped.newPath);
-      if (r === "moved") moved++;
+      if (r === "moved" || r === "in_place") moved++;
       else if (r === "copied") copied++;
       newAtts[attId] = mapped.entry;
     }
@@ -3372,8 +3906,10 @@ var SimpleSyncMigrator = class {
       idx.updated_at = isoNow(now);
       await writeJson(adapter, paths.indexManifest, idx);
     }
-    const snapshot = new Set(mig.legacy_paths_snapshot);
-    for (const p of shardPaths) if (!snapshot.has(p) && await adapter.getFile(p)) snapshot.add(p);
+    const snapshot = new Set(mig.legacy_paths_snapshot.filter((p) => !isProtectedV2Path(p, paths)));
+    for (const p of shardPaths) {
+      if (!isProtectedV2Path(p, paths) && !snapshot.has(p) && await adapter.getFile(p)) snapshot.add(p);
+    }
     const nextManifest = {
       ...manifest,
       updated_at: isoNow(now),
@@ -3417,6 +3953,7 @@ var SimpleSyncMigrator = class {
     }
     const deleted = [];
     for (const p of mig.legacy_paths_snapshot) {
+      if (isProtectedV2Path(p, paths)) continue;
       try {
         await adapter.deleteFile(p);
         deleted.push(p);
@@ -3480,7 +4017,7 @@ var SimpleSyncEngine = class {
     this.uploadThrottleMs = Math.max(0, Number(opts.uploadThrottleMs ?? 0));
     this.gcSupersededShards = opts.gcSupersededShards !== false;
     this.migrator = opts.migrator ?? new SimpleSyncMigrator({ now: this.nowFn });
-    this.adapterFactory = opts.adapterFactory ?? ((t) => createCoreStorageAdapter(t, opts.fetchFn));
+    this.adapterFactory = opts.adapterFactory ?? ((t) => createCoreStorageAdapter(t, opts.fetchFn, { appId: this.delegate.appId }));
   }
   get isSyncing() {
     return this.syncInFlight;
@@ -3494,7 +4031,8 @@ var SimpleSyncEngine = class {
     for (const target of this.activeTargets(targets)) {
       out.targets_checked++;
       try {
-        const adapter = await this.adapterFactory(target);
+        const effectiveTarget = normalizeTargetRootForApp(target, this.delegate.appId);
+        const adapter = await this.adapterFactory(effectiveTarget);
         const read = await this.migrator.readAuthWithLegacyFallback(adapter, this.delegate.appId);
         if (read.snapshot) out.merged += Number(await this.delegate.mergeAuthSnapshot(read.snapshot)) || 0;
       } catch (e) {
@@ -3610,9 +4148,10 @@ var SimpleSyncEngine = class {
   async openSession(target) {
     const t0 = Date.now();
     try {
-      const adapter = await this.adapterFactory(target);
+      const effectiveTarget = normalizeTargetRootForApp(target, this.delegate.appId);
+      const adapter = await this.adapterFactory(effectiveTarget);
       const paths = buildAppSyncPaths(this.delegate.appId);
-      const endpointNorm = normalizeTargetEndpoint(target) || `${target.type}:${target.id}`;
+      const endpointNorm = normalizeTargetEndpoint(effectiveTarget) || `${effectiveTarget.type}:${effectiveTarget.id}`;
       const epHash = (await sha256Hex(endpointNorm)).slice(0, 12);
       const cacheScope = `${target.id}@${epHash}`;
       return {
@@ -3815,7 +4354,8 @@ var SimpleSyncEngine = class {
     if (result.pulled_records > 0 || result.downloaded_files > 0) await delegate.persistLocalState?.();
   }
   guardProtocol(manifest, target) {
-    if (manifest && typeof manifest.min_compatible_client_protocol === "number" && manifest.min_compatible_client_protocol > SIMPLE_SYNC_PROTOCOL_VERSION) {
+    const isV2 = !!manifest && (manifest.schema === "simple_sync_manifest_v2" || typeof manifest.layout_version === "number" && manifest.layout_version >= SIMPLE_SYNC_LAYOUT_VERSION);
+    if (isV2 && typeof manifest.min_compatible_client_protocol === "number" && manifest.min_compatible_client_protocol > SIMPLE_SYNC_PROTOCOL_VERSION) {
       throw new SyncError({
         code: "PROTOCOL_INCOMPATIBLE",
         message: `[${target.name}] \u4E91\u7AEF\u6570\u636E\u534F\u8BAE\u7248\u672C\u8F83\u65B0\uFF08\u9700\u8981\u5BA2\u6237\u7AEF\u534F\u8BAE \u2265 ${manifest.min_compatible_client_protocol}\uFF09\uFF0C\u8BF7\u5148\u5347\u7EA7\u672C\u5E94\u7528\u540E\u518D\u540C\u6B65`,
@@ -4001,6 +4541,7 @@ var SimpleSyncEngine = class {
       index.updated_at = isoNow(now);
       await writeJson(adapter, paths.indexManifest, index);
     }
+    const isRemoteV2 = !!remoteManifest && (remoteManifest.schema === "simple_sync_manifest_v2" || typeof remoteManifest.layout_version === "number" && remoteManifest.layout_version >= SIMPLE_SYNC_LAYOUT_VERSION);
     const manifest = {
       schema: "simple_sync_manifest_v2",
       app_id: paths.appId,
@@ -4008,7 +4549,10 @@ var SimpleSyncEngine = class {
       app_version: delegate.appVersion,
       layout_version: SIMPLE_SYNC_LAYOUT_VERSION,
       protocol_version: SIMPLE_SYNC_PROTOCOL_VERSION,
-      min_compatible_client_protocol: Math.max(remoteManifest?.min_compatible_client_protocol ?? 0, SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL),
+      min_compatible_client_protocol: Math.max(
+        isRemoteV2 ? remoteManifest?.min_compatible_client_protocol ?? 0 : 0,
+        SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL
+      ),
       db_schema_version: delegate.dbSchemaVersion,
       privacy_mode: target.privacy_mode,
       last_device_id: delegate.deviceId,
@@ -4292,6 +4836,7 @@ exports.extractQrConfigToken = extractQrConfigToken;
 exports.fetchWithRateLimitRetry = fetchWithRateLimitRetry;
 exports.filterPresetsByPlatform = filterPresetsByPlatform;
 exports.findSyncTargetPreset = findSyncTargetPreset;
+exports.formatEffectiveSyncDir = formatEffectiveSyncDir;
 exports.formatHttpStorageError = formatHttpStorageError;
 exports.generateUuid = generateUuid;
 exports.getSyncPresetGroupLabel = getSyncPresetGroupLabel;
@@ -4310,6 +4855,7 @@ exports.nextMonotonicTimestamp = nextMonotonicTimestamp;
 exports.normalizeAppId = normalizeAppId;
 exports.normalizeRelPath = normalizeRelPath;
 exports.normalizeTargetEndpoint = normalizeTargetEndpoint;
+exports.normalizeTargetRootForApp = normalizeTargetRootForApp;
 exports.normalizeWebDavBaseUrl = normalizeWebDavBaseUrl;
 exports.parseMultipartQrChunk = parseMultipartQrChunk;
 exports.parsePropfind = parsePropfind;

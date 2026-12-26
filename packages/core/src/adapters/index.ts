@@ -1,3 +1,4 @@
+import { normalizeAppId, normalizeTargetRootForApp } from '../layout';
 import { SyncError, type FetchLike, type ISyncStorageAdapter, type SyncTargetConfig } from '../types';
 import type { RateLimitRetryOptions } from './errors';
 import { WebDavAdapter } from './webdav';
@@ -11,6 +12,8 @@ export * from './serverApi';
 export * from './memory';
 
 export interface CreateAdapterOptions {
+  /** Optional appId used to normalize app-suffixed roots (avoiding `<appId>/<appId>/` double nesting) and scope WebDAV probes. */
+  appId?: string;
   retry?: RateLimitRetryOptions;
   /** Optional clock provider for deterministic SigV4 tests. */
   now?: () => Date;
@@ -37,18 +40,21 @@ export function createCoreStorageAdapter(
     });
   }
 
-  switch (target.type) {
+  const effectiveTarget = options.appId ? normalizeTargetRootForApp(target, options.appId) : target;
+  const probeDir = options.appId ? normalizeAppId(options.appId) : '';
+
+  switch (effectiveTarget.type) {
     case 'webdav':
-      return new WebDavAdapter(target, resolvedFetch, options.retry);
+      return new WebDavAdapter(effectiveTarget, resolvedFetch, options.retry, undefined, probeDir);
     case 's3':
-      return new S3CompatibleAdapter(target, resolvedFetch, options.retry, options.now);
+      return new S3CompatibleAdapter(effectiveTarget, resolvedFetch, options.retry, options.now);
     case 'server_api':
-      return new ServerApiAdapter(target, resolvedFetch, options.retry, options.serverChunkSize);
+      return new ServerApiAdapter(effectiveTarget, resolvedFetch, options.retry, options.serverChunkSize);
     default:
       throw new SyncError({
         code: 'INVALID_CONFIG',
-        message: `${target.name ? `[${target.name}] ` : ''}核心层不支持的存储类型：${target.type}（本地目录请使用 @simple-sync-kit/node 适配器）`,
-        targetName: target.name,
+        message: `${effectiveTarget.name ? `[${effectiveTarget.name}] ` : ''}核心层不支持的存储类型：${effectiveTarget.type}（本地目录请使用 @simple-sync-kit/node 适配器）`,
+        targetName: effectiveTarget.name,
       });
   }
 }

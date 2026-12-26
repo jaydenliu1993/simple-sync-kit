@@ -3,7 +3,7 @@
  * Shared across @simple-sync-kit/core, node, worker, react-headless, and react-ui.
  * Zero Node.js or platform-specific dependencies.
  */
-declare const SIMPLE_SYNC_KIT_VERSION = "1.0.0";
+declare const SIMPLE_SYNC_KIT_VERSION = "1.0.4";
 declare const SIMPLE_SYNC_LAYOUT_VERSION = 2;
 declare const SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 declare const SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -113,6 +113,8 @@ interface ISyncStorageAdapter {
         etag?: string;
     } | void>;
     deleteFile(relPath: string): Promise<void>;
+    /** Optional safe empty-directory removal used to tidy superseded migration directories. */
+    deleteDir?(relDir: string): Promise<void>;
     moveFile?(fromRelPath: string, toRelPath: string): Promise<boolean>;
     listFiles?(relDir?: string): Promise<StorageListEntry[]>;
 }
@@ -151,7 +153,7 @@ interface LegacyJianzhangShardEnvelope {
     iv: string;
     data: string;
 }
-type LegacyLayoutKind = 'jianzhang' | 'jiankang' | 'none';
+type LegacyLayoutKind = 'jianzhang' | 'jiankang' | 'v2_rename' | 'none';
 interface RemoteRegistryAppEntry {
     app_id: string;
     app_name?: string;
@@ -166,6 +168,8 @@ interface RemoteRegistryFile {
 }
 interface MigrationRecord {
     from_layout: LegacyLayoutKind;
+    /** Relative prefix where legacy files resided (`''` for root, or `<app_id>` for in-place). */
+    legacy_source_prefix?: string;
     started_at: string;
     completed_at: string;
     grace_until: string;
@@ -211,6 +215,7 @@ interface MigrationCheckpoint {
     schema: 'simple_sync_migration_checkpoint_v1';
     app_id: string;
     from_layout: LegacyLayoutKind;
+    source_prefix?: string;
     started_at: string;
     updated_at: string;
     auth_migrated: boolean;
@@ -384,9 +389,21 @@ interface PairingDecodeResult {
  * Enforces strict `<app_id>/` namespace isolation so multiple apps can safely share
  * the exact same WebDAV / S3 / local sync root directory without collisions.
  */
+
 declare function nextMonotonicTimestamp(): string;
 declare function sanitizePathSegment(raw: string, maxLen?: number): string;
 declare function normalizeAppId(appId: string): string;
+/**
+ * Normalize a configured sync target's root path against `appId` so users can paste EITHER:
+ *   - a shared multi-app universal root (e.g. `https://dav.jianguoyun.com/dav/软件同步/DAV` or `E:\Nutstore\软件同步`)
+ *   - OR an app-specific folder ending with `/<appId>` (e.g. `.../DAV/SimpleWell` or `E:\Nutstore\软件同步\SimpleWell`)
+ * and BOTH resolve cleanly to `<root>/<appId>/` with zero `<appId>/<appId>/` double-nesting.
+ */
+declare function normalizeTargetRootForApp<T extends Pick<SyncTargetConfig, 'type' | 'webdav_url' | 'local_dir' | 's3_prefix'>>(target: T, rawAppId?: string): T;
+/**
+ * Format the effective `<root>/<appId>` data directory for UI preview.
+ */
+declare function formatEffectiveSyncDir(target: Pick<SyncTargetConfig, 'type' | 'webdav_url' | 'local_dir' | 's3_endpoint' | 's3_bucket' | 's3_prefix' | 'server_url'>, rawAppId?: string): string;
 declare function normalizeRelPath(relPath: string): string;
 interface AppSyncPaths {
     readonly appId: string;
@@ -571,8 +588,9 @@ declare class WebDavAdapter implements ISyncStorageAdapter {
     private readonly baseUrl;
     private readonly authHeader?;
     private readonly name;
+    private readonly probeDir;
     private readonly knownDirs;
-    constructor(target: SyncTargetConfig, fetchFn: FetchLike, retry?: RateLimitRetryOptions, proxyOptions?: BrowserWebDavProxyOptions | false);
+    constructor(target: SyncTargetConfig, fetchFn: FetchLike, retry?: RateLimitRetryOptions, proxyOptions?: BrowserWebDavProxyOptions | false, probeDir?: string);
     private url;
     private req;
     testConnection(): Promise<StorageTestResult>;
@@ -583,6 +601,7 @@ declare class WebDavAdapter implements ISyncStorageAdapter {
         etag?: string;
     }>;
     deleteFile(relPath: string): Promise<void>;
+    deleteDir(relDir: string): Promise<void>;
     moveFile(fromRelPath: string, toRelPath: string): Promise<boolean>;
     listFiles(relDir?: string): Promise<StorageListEntry[]>;
 }
@@ -725,6 +744,7 @@ declare class MemoryStorageAdapter implements ISyncStorageAdapter {
         etag?: string;
     }>;
     deleteFile(relPath: string): Promise<void>;
+    deleteDir(relDir: string): Promise<void>;
     moveFile(fromRelPath: string, toRelPath: string): Promise<boolean>;
     listFiles(relDir?: string): Promise<StorageListEntry[]>;
     hasFile(relPath: string): boolean;
@@ -736,6 +756,8 @@ declare class MemoryStorageAdapter implements ISyncStorageAdapter {
 }
 
 interface CreateAdapterOptions {
+    /** Optional appId used to normalize app-suffixed roots (avoiding `<appId>/<appId>/` double nesting) and scope WebDAV probes. */
+    appId?: string;
     retry?: RateLimitRetryOptions;
     /** Optional clock provider for deterministic SigV4 tests. */
     now?: () => Date;
@@ -814,8 +836,10 @@ declare const LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL = 99;
 interface LegacyDetection {
     /** True when `<app_id>/manifest.json` exists with layout_version >= 2. */
     migrated: boolean;
-    /** Legacy layout kind found at the root (or `none`). When `migrated`, this is the recorded origin. */
+    /** Legacy layout kind found (`'jiankang'`, `'jianzhang'`, `'v2_rename'`, or `'none'`). When `migrated`, this is the recorded origin. */
     kind: LegacyLayoutKind;
+    /** Relative directory prefix where legacy / transitional files were found (`''`, `<appId>`, `<appId>/jiankang`, `jiankang`, etc.). */
+    source_prefix?: string;
     manifest: RemoteAppManifest | null;
     /** Legacy probe files that currently exist. */
     legacy_paths: string[];
@@ -852,9 +876,10 @@ declare class SimpleSyncMigrator {
     private readonly graceDays;
     constructor(options?: SimpleSyncMigratorOptions);
     detectLegacyLayout(adapter: ISyncStorageAdapter, rawAppId: string): Promise<LegacyDetection>;
-    /** Prefer `<app_id>/config/auth_members.enc.json`; fall back to the legacy path (dual-read). */
+    /** Prefer `<app_id>/config/auth_members.enc.json`; fall back through transitional v2 and legacy v1 paths. */
     readAuthWithLegacyFallback(adapter: ISyncStorageAdapter, rawAppId: string): Promise<AuthReadResult>;
     ensureMigratedOrSweep(params: MigrationParams): Promise<MigrationReport>;
+    private runV2NamespaceMigration;
     private runMigration;
     private discoverLegacyShards;
     /**
@@ -867,8 +892,10 @@ declare class SimpleSyncMigrator {
     private needUnlock;
     private migrateAttachments;
     private mapAttachment;
-    /** Move preferred; copy fallback. Resume-safe: if the source is gone but destination exists, treat as moved. */
+    /** Move preferred; copy fallback; in-place zero-op when `from === to`. */
     private relocateFile;
+    private relocateSubtreeBestEffort;
+    private pruneEmptyDirTree;
     private writeNewLayoutIndex;
     private bumpLegacyJiankangManifest;
     private sweepGracePeriod;
@@ -1010,5 +1037,5 @@ declare class SyncScheduler {
     private emit;
 }
 
-export { CHUNK_MAGIC_LEGACY_JIANKANG, CHUNK_MAGIC_V2, CHUNK_SIZE_BYTES, DEFAULT_GRACE_PERIOD_DAYS, DEFAULT_KDF_ITERATIONS, DEFAULT_SYNC_POLICY, LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL, LEGACY_JIANKANG_PATHS, LEGACY_JIANZHANG_PATHS, MemoryStorageAdapter, PAIRING_MAX_SINGLE, PAIRING_MULTIPART_PREFIX, PAIRING_PIN_ITERATIONS, PAIRING_PREFIX, PAIRING_SLICE_SIZE, PAIRING_URL_FRAGMENT, REGISTRY_PATH, S3CompatibleAdapter, SERVER_API_CHUNK_SIZE, SIMPLE_SYNC_KIT_VERSION, SIMPLE_SYNC_LAYOUT_VERSION, SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL, SIMPLE_SYNC_PROTOCOL_VERSION, SYNC_TARGET_PRESETS, ServerApiAdapter, SimpleSyncEngine, SimpleSyncMigrator, SyncError, SyncScheduler, WebDavAdapter, applyDecodedPairingTargets, assembleMultipartQrChunks, attachBrowserLifecycleFlush, base64ToBytes, buildAndroidAppIntentUrl, buildAppSyncPaths, buildLegacyJianzhangShardAad, buildTargetFromPreset, bytesToBase64, bytesToBase64Url, canonicalAuthSnapshotHash, cleanupMigratedLegacyFiles, crc16, createCoreStorageAdapter, createUserKeyBundle, decodePairingToken, decryptBytesAesGcm, decryptChunkedBinary, decryptJsonWithKey, decryptLegacyJianzhangShard, deriveKeyBytesFromPassword, detectLegacyLayout, encodePairingConfig, encodeUrlPathSegments, encryptBytesAesGcm, encryptChunkedBinary, encryptJsonWithKey, encryptLegacyJianzhangShard, ensureMigratedOrSweep, extractQrConfigToken, fetchWithRateLimitRetry, filterPresetsByPlatform, findSyncTargetPreset, formatHttpStorageError, generateUuid, getSyncPresetGroupLabel, getSyncProviderLabel, getSyncTargetTypeLabel, hashPassword, importAesKeyFromRaw, isChunkedEncryptedBinary, isLegacyJianzhangShardEnvelope, isLegacyPasswordHash, isLocalDirSupportedOnPlatform, isPinProtectedPairingToken, isTargetConfigured, legacyJianzhangMobileHash, nextMonotonicTimestamp, normalizeAppId, normalizeRelPath, normalizeTargetEndpoint, normalizeWebDavBaseUrl, parseMultipartQrChunk, parsePropfind, randomBase64, randomBytes, readAuthWithLegacyFallback, resolveActiveSyncTargets, resolveBrowserWebDavUrl, rewrapUmkWithNewPassword, sanitizeErrorBody, sanitizePathSegment, sha256Hex, signSigV4, summarizeSyncStatus, toNetworkError, unlockUserKeyBundle, unwrapKeyWithRsaPrivate, utf8ToBase64, verifyPassword, wrapKeyWithRsaPublic, wrapQrChunkAsUniversalUrl };
+export { CHUNK_MAGIC_LEGACY_JIANKANG, CHUNK_MAGIC_V2, CHUNK_SIZE_BYTES, DEFAULT_GRACE_PERIOD_DAYS, DEFAULT_KDF_ITERATIONS, DEFAULT_SYNC_POLICY, LEGACY_JIANKANG_BUMPED_MIN_PROTOCOL, LEGACY_JIANKANG_PATHS, LEGACY_JIANZHANG_PATHS, MemoryStorageAdapter, PAIRING_MAX_SINGLE, PAIRING_MULTIPART_PREFIX, PAIRING_PIN_ITERATIONS, PAIRING_PREFIX, PAIRING_SLICE_SIZE, PAIRING_URL_FRAGMENT, REGISTRY_PATH, S3CompatibleAdapter, SERVER_API_CHUNK_SIZE, SIMPLE_SYNC_KIT_VERSION, SIMPLE_SYNC_LAYOUT_VERSION, SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL, SIMPLE_SYNC_PROTOCOL_VERSION, SYNC_TARGET_PRESETS, ServerApiAdapter, SimpleSyncEngine, SimpleSyncMigrator, SyncError, SyncScheduler, WebDavAdapter, applyDecodedPairingTargets, assembleMultipartQrChunks, attachBrowserLifecycleFlush, base64ToBytes, buildAndroidAppIntentUrl, buildAppSyncPaths, buildLegacyJianzhangShardAad, buildTargetFromPreset, bytesToBase64, bytesToBase64Url, canonicalAuthSnapshotHash, cleanupMigratedLegacyFiles, crc16, createCoreStorageAdapter, createUserKeyBundle, decodePairingToken, decryptBytesAesGcm, decryptChunkedBinary, decryptJsonWithKey, decryptLegacyJianzhangShard, deriveKeyBytesFromPassword, detectLegacyLayout, encodePairingConfig, encodeUrlPathSegments, encryptBytesAesGcm, encryptChunkedBinary, encryptJsonWithKey, encryptLegacyJianzhangShard, ensureMigratedOrSweep, extractQrConfigToken, fetchWithRateLimitRetry, filterPresetsByPlatform, findSyncTargetPreset, formatEffectiveSyncDir, formatHttpStorageError, generateUuid, getSyncPresetGroupLabel, getSyncProviderLabel, getSyncTargetTypeLabel, hashPassword, importAesKeyFromRaw, isChunkedEncryptedBinary, isLegacyJianzhangShardEnvelope, isLegacyPasswordHash, isLocalDirSupportedOnPlatform, isPinProtectedPairingToken, isTargetConfigured, legacyJianzhangMobileHash, nextMonotonicTimestamp, normalizeAppId, normalizeRelPath, normalizeTargetEndpoint, normalizeTargetRootForApp, normalizeWebDavBaseUrl, parseMultipartQrChunk, parsePropfind, randomBase64, randomBytes, readAuthWithLegacyFallback, resolveActiveSyncTargets, resolveBrowserWebDavUrl, rewrapUmkWithNewPassword, sanitizeErrorBody, sanitizePathSegment, sha256Hex, signSigV4, summarizeSyncStatus, toNetworkError, unlockUserKeyBundle, unwrapKeyWithRsaPrivate, utf8ToBase64, verifyPassword, wrapKeyWithRsaPublic, wrapQrChunkAsUniversalUrl };
 export type { AesGcmEnvelope, AppSyncPaths, AuthReadResult, AuthSnapshot, BrowserWebDavProxyOptions, CleanupOptions, CleanupResult, CreateAdapterOptions, FetchLike, ISyncAppDelegate, ISyncStorageAdapter, LegacyDetection, LegacyJianzhangShardEnvelope, LegacyLayoutKind, MemoryFault, MemoryFaultKind, MemoryFaultOp, MemoryStats, MigrationCheckpoint, MigrationParams, MigrationRecord, MigrationReport, MultipartQrChunk, OverallSyncHealth, PairingDecodeResult, PairingEncodeOptions, PairingEncodeResult, PairingImportMode, PairingPayload, PullAuthResult, RateLimitRetryOptions, RemoteAppManifest, RemoteIndexManifest, RemoteRegistryAppEntry, RemoteRegistryFile, SchedulerEngine, SigV4Input, SimpleSyncEngineOptions, SimpleSyncMigratorOptions, StorageListEntry, StorageReadResult, StorageTestResult, SyncAllResult, SyncAttachmentDescriptor, SyncAttachmentIndexEntry, SyncDirection, SyncErrorCode, SyncPhase, SyncPlatform, SyncPolicyConfig, SyncPrivacyMode, SyncRunOptions, SyncSchedulerListener, SyncSchedulerOptions, SyncSchedulerRunOptions, SyncSchedulerState, SyncScopeDescriptor, SyncScopeShard, SyncStatusSummary, SyncTargetConfig, SyncTargetPreset, SyncTargetProvider, SyncTargetRunResult, SyncTargetType, UnlockedUserKeys, UserKeyBundle };

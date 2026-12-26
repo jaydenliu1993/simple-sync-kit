@@ -35,7 +35,7 @@ export const SYNC_TARGET_PRESETS: readonly SyncTargetPreset[] = [
     defaultName: '坚果云 WebDAV',
     provider: 'jianguoyun',
     webdav_url: 'https://dav.jianguoyun.com/dav/SimpleSync',
-    hint: '请在坚果云「账户信息 → 安全选项 → 第三方应用管理」生成应用专用密码（切勿填写登录密码），多个应用可安全共用同一同步根目录。',
+    hint: '填写多应用通用的同步根目录即可（如 https://dav.jianguoyun.com/dav/软件同步/DAV），软件会自动在其中按应用名（如 SimpleWell / SimpleLedger）独立建目录隔离；密码请使用坚果云第三方应用专用密码。',
   },
   {
     key: 'webdav_alist',

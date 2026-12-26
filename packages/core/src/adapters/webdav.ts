@@ -127,6 +127,7 @@ export class WebDavAdapter implements ISyncStorageAdapter {
   private readonly baseUrl: string;
   private readonly authHeader?: string;
   private readonly name: string;
+  private readonly probeDir: string;
   private readonly knownDirs = new Set<string>();
 
   constructor(
@@ -134,9 +135,11 @@ export class WebDavAdapter implements ISyncStorageAdapter {
     private readonly fetchFn: FetchLike,
     private readonly retry: RateLimitRetryOptions = {},
     proxyOptions?: BrowserWebDavProxyOptions | false,
+    probeDir = '',
   ) {
     this.targetId = target.id;
     this.name = target.name;
+    this.probeDir = normalizeRelPath(probeDir);
     const rawUrl = target.webdav_url || '';
     this.baseUrl =
       proxyOptions === false
@@ -190,15 +193,22 @@ export class WebDavAdapter implements ISyncStorageAdapter {
 
   async testConnection(): Promise<StorageTestResult> {
     const start = Date.now();
-    const probe = `.simple-sync-probe-${Date.now().toString(36)}.tmp`;
+    const probeName = `.simple-sync-probe-${Date.now().toString(36)}.tmp`;
+    const probe = this.probeDir ? `${this.probeDir}/${probeName}` : probeName;
     let autoCreatedDir = false;
     try {
       let put = await this.req(probe, 'PUT', { 'Content-Type': 'text/plain' }, new TextEncoder().encode('ok'));
       if (put.status === 404 || put.status === 409) {
-        const mk = await this.req('', 'MKCOL', {}, undefined, true);
-        if (mk.ok || mk.status === 201 || mk.status === 405) {
+        if (this.probeDir) {
+          await this.ensureDir(this.probeDir);
           autoCreatedDir = true;
           put = await this.req(probe, 'PUT', { 'Content-Type': 'text/plain' }, new TextEncoder().encode('ok'));
+        } else {
+          const mk = await this.req('', 'MKCOL', {}, undefined, true);
+          if (mk.ok || mk.status === 201 || mk.status === 405) {
+            autoCreatedDir = true;
+            put = await this.req(probe, 'PUT', { 'Content-Type': 'text/plain' }, new TextEncoder().encode('ok'));
+          }
         }
       }
       if (!put.ok) {
@@ -307,6 +317,20 @@ export class WebDavAdapter implements ISyncStorageAdapter {
     if (!resp.ok && resp.status !== 404) {
       throw await formatHttpStorageError(resp, '删除文件', this.name);
     }
+  }
+
+  async deleteDir(relDir: string): Promise<void> {
+    const dir = normalizeRelPath(relDir);
+    if (!dir) return;
+    // RFC 4918 DELETE on a collection is recursive, so guard strictly with an empty check first.
+    const entries = await this.listFiles(dir);
+    if (entries.length > 0) return;
+    const resp = await this.req(dir, 'DELETE', {}, undefined, true);
+    if (resp.ok || resp.status === 404 || resp.status === 405 || resp.status === 409) {
+      this.knownDirs.delete(dir);
+      return;
+    }
+    throw await formatHttpStorageError(resp, '删除空目录', this.name);
   }
 
   async moveFile(fromRelPath: string, toRelPath: string): Promise<boolean> {

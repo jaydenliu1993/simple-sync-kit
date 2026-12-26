@@ -4,7 +4,7 @@ import type {
   ISyncStorageAdapter,
   SyncTargetConfig,
 } from '@simple-sync-kit/core';
-import { SyncError, createCoreStorageAdapter } from '@simple-sync-kit/core';
+import { SyncError, createCoreStorageAdapter, normalizeTargetRootForApp } from '@simple-sync-kit/core';
 import { createDirectChinaWebDavFetch, type DirectChinaWebDavFetchOptions } from './directFetch';
 import { LocalDirAdapter } from './localDirAdapter';
 
@@ -25,18 +25,19 @@ export function createNodeStorageAdapter(
   target: SyncTargetConfig,
   options: NodeStorageAdapterOptions = {},
 ): ISyncStorageAdapter {
-  if (target.type === 'local_dir') {
-    const dir = target.local_dir?.trim();
+  const effectiveTarget = options.appId ? normalizeTargetRootForApp(target, options.appId) : target;
+  if (effectiveTarget.type === 'local_dir') {
+    const dir = effectiveTarget.local_dir?.trim();
     if (!dir) {
       throw new SyncError({
         code: 'INVALID_CONFIG',
-        message: `${target.name ? `[${target.name}] ` : ''}Local directory path is not configured`,
-        targetName: target.name,
+        message: `${effectiveTarget.name ? `[${effectiveTarget.name}] ` : ''}Local directory path is not configured`,
+        targetName: effectiveTarget.name,
       });
     }
-    return new LocalDirAdapter(dir, { targetId: target.id, targetName: target.name });
+    return new LocalDirAdapter(dir, { targetId: effectiveTarget.id, targetName: effectiveTarget.name });
   }
   const { directFetch, fetchFn, ...coreOptions } = options;
   const fetchImpl = fetchFn ?? createDirectChinaWebDavFetch(directFetch);
-  return createCoreStorageAdapter(target, fetchImpl, coreOptions);
+  return createCoreStorageAdapter(effectiveTarget, fetchImpl, coreOptions);
 }

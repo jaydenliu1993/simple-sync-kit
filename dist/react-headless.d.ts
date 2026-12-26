@@ -3,7 +3,7 @@
  * Shared across @simple-sync-kit/core, node, worker, react-headless, and react-ui.
  * Zero Node.js or platform-specific dependencies.
  */
-declare const SIMPLE_SYNC_KIT_VERSION = "1.0.0";
+declare const SIMPLE_SYNC_KIT_VERSION = "1.0.4";
 type SyncTargetType = 'webdav' | 's3' | 'server_api' | 'local_dir';
 type SyncTargetProvider = 'jianguoyun' | 'alist' | '123pan' | 'pikpak' | 'teracloud' | 'koofr' | 'pcloud' | 'box' | 'yandex' | 'nextcloud' | 'nas' | 'baidu' | 'quark' | 'onedrive' | 'icloud' | 'gdrive' | 'dropbox' | 'r2' | 'oss' | 'cos' | 'minio' | 's3' | 'custom';
 type SyncDirection = 'bidirectional' | 'push_only' | 'pull_only';
@@ -94,6 +94,8 @@ interface ISyncStorageAdapter {
         etag?: string;
     } | void>;
     deleteFile(relPath: string): Promise<void>;
+    /** Optional safe empty-directory removal used to tidy superseded migration directories. */
+    deleteDir?(relDir: string): Promise<void>;
     moveFile?(fromRelPath: string, toRelPath: string): Promise<boolean>;
     listFiles?(relDir?: string): Promise<StorageListEntry[]>;
 }
@@ -103,7 +105,7 @@ interface UnlockedUserKeys {
     privateKey?: CryptoKey;
     publicKeyB64?: string;
 }
-type LegacyLayoutKind = 'jianzhang' | 'jiankang' | 'none';
+type LegacyLayoutKind = 'jianzhang' | 'jiankang' | 'v2_rename' | 'none';
 interface MigrationReport {
     detected: LegacyLayoutKind;
     migrated: boolean;

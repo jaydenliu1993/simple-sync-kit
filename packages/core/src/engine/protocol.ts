@@ -99,15 +99,28 @@ export async function updateRegistry(
   adapter: ISyncStorageAdapter,
   entry: RemoteRegistryAppEntry,
   now: Date,
+  options: { removeAppIds?: readonly string[] } = {},
 ): Promise<void> {
-  const existing = await readJson<RemoteRegistryFile>(adapter, REGISTRY_PATH);
-  const apps =
-    existing && existing.apps && typeof existing.apps === 'object' ? { ...existing.apps } : ({} as Record<string, RemoteRegistryAppEntry>);
-  const prev = apps[entry.app_id];
-  apps[entry.app_id] = { ...prev, ...entry, migrated_from: entry.migrated_from ?? prev?.migrated_from };
-  if (apps[entry.app_id].migrated_from === undefined) delete apps[entry.app_id].migrated_from;
-  const next: RemoteRegistryFile = { schema: 'simple_sync_registry_v1', updated_at: isoNow(now), apps };
-  await writeJson(adapter, REGISTRY_PATH, next);
+  try {
+    const existing = await readJson<RemoteRegistryFile>(adapter, REGISTRY_PATH);
+    const apps =
+      existing && existing.apps && typeof existing.apps === 'object' ? { ...existing.apps } : ({} as Record<string, RemoteRegistryAppEntry>);
+    for (const stale of options.removeAppIds ?? []) {
+      if (stale && stale !== entry.app_id) delete apps[stale];
+    }
+    const prev = apps[entry.app_id];
+    apps[entry.app_id] = { ...prev, ...entry, migrated_from: entry.migrated_from ?? prev?.migrated_from };
+    if (apps[entry.app_id].migrated_from === undefined) delete apps[entry.app_id].migrated_from;
+    const next: RemoteRegistryFile = { schema: 'simple_sync_registry_v1', updated_at: isoNow(now), apps };
+    await writeJson(adapter, REGISTRY_PATH, next);
+  } catch (e) {
+    // Some restricted WebDAV servers disallow writing `.simple-sync/` at a read-only parent root (e.g. bare `/dav/`).
+    // Treat FORBIDDEN/NOT_FOUND on the optional multi-app registry as non-fatal; propagate auth/network/rate-limit errors.
+    if (e instanceof SyncError && (e.code === 'FORBIDDEN' || e.code === 'NOT_FOUND')) {
+      return;
+    }
+    throw e;
+  }
 }
 
 // ------------------------------------------------------------

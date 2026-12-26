@@ -4,6 +4,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmdirSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -166,6 +167,18 @@ export class LocalDirAdapter implements ISyncStorageAdapter {
     } catch (e) {
       if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return;
       throw toSyncError(e, '删除文件失败', this.targetName);
+    }
+  }
+
+  async deleteDir(relDir: string): Promise<void> {
+    const abs = this.resolveSafe(relDir);
+    if (abs === this.rootDir) return;
+    try {
+      rmdirSync(abs);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTEMPTY' || code === 'EEXIST') return;
+      throw toSyncError(e, '删除空目录失败', this.targetName);
     }
   }
 

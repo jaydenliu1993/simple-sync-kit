@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  formatEffectiveSyncDir,
   getSyncPresetGroupLabel,
   getSyncProviderLabel,
   getSyncTargetTypeLabel,
@@ -231,6 +232,7 @@ function TargetFields({ target, onPatch }: { target: SyncTargetConfig; onPatch: 
 
 interface TargetCardProps {
   target: SyncTargetConfig;
+  appId?: string;
   hook: UseSyncTargetsResult;
   features: Required<SyncSettingsFeatures>;
   editSaveMode: 'immediate' | 'draft';
@@ -239,7 +241,7 @@ interface TargetCardProps {
   footer?: ReactNode;
 }
 
-function TargetCard({ target, hook, features, editSaveMode, onSyncTarget, classNames, footer }: TargetCardProps) {
+function TargetCard({ target, appId, hook, features, editSaveMode, onSyncTarget, classNames, footer }: TargetCardProps) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<SyncTargetConfig>(target);
   const [syncingOne, setSyncingOne] = useState(false);
@@ -282,15 +284,21 @@ function TargetCard({ target, hook, features, editSaveMode, onSyncTarget, classN
   const last = formatTime(target.last_synced_at);
   const showAttachments = features.attachments;
   const showPrivacy = features.privacyMode;
+  const effectiveDir = appId ? formatEffectiveSyncDir(activeTarget, appId) : '';
 
   return (
     <li className={cx('ssk-card', classNames?.card)} data-target-id={target.id}>
       <div className="ssk-card-head">
         <div style={{ minWidth: 0 }}>
           <p className="ssk-card-name">{target.name}</p>
-          <p className="ssk-hint" style={{ margin: '2px 0 4px', wordBreak: 'break-all' }}>
+          <p className="ssk-hint" style={{ margin: '2px 0 2px', wordBreak: 'break-all' }}>
             {formatEndpointSummary(target)}
           </p>
+          {effectiveDir ? (
+            <p className="ssk-hint" style={{ margin: '0 0 4px', wordBreak: 'break-all', opacity: 0.85 }}>
+              数据目录：{effectiveDir}
+            </p>
+          ) : null}
           <div className="ssk-meta">
             <span className="ssk-badge">{getSyncTargetTypeLabel(target.type)}</span>
             {target.provider && target.provider !== 'custom' ? <span className="ssk-badge">{getSyncProviderLabel(target.provider)}</span> : null}
@@ -556,6 +564,7 @@ export function SyncSettingsPanel(props: SyncSettingsPanelProps) {
             <TargetCard
               key={t.id}
               target={t}
+              appId={hookOptions.appId}
               hook={hook}
               features={features}
               editSaveMode={editSaveMode}

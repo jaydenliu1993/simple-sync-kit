@@ -12,7 +12,7 @@ import {
   isChunkedEncryptedBinary,
   sha256Hex,
 } from '../crypto';
-import { buildAppSyncPaths, normalizeAppId, type AppSyncPaths } from '../layout';
+import { buildAppSyncPaths, normalizeAppId, normalizeTargetRootForApp, type AppSyncPaths } from '../layout';
 import { SimpleSyncMigrator } from '../migrator';
 import { normalizeTargetEndpoint } from '../presets';
 import {
@@ -143,7 +143,8 @@ export class SimpleSyncEngine {
     this.uploadThrottleMs = Math.max(0, Number(opts.uploadThrottleMs ?? 0));
     this.gcSupersededShards = opts.gcSupersededShards !== false;
     this.migrator = opts.migrator ?? new SimpleSyncMigrator({ now: this.nowFn });
-    this.adapterFactory = opts.adapterFactory ?? ((t) => createCoreStorageAdapter(t, opts.fetchFn));
+    this.adapterFactory =
+      opts.adapterFactory ?? ((t) => createCoreStorageAdapter(t, opts.fetchFn, { appId: this.delegate.appId }));
   }
 
   get isSyncing(): boolean {
@@ -160,7 +161,8 @@ export class SimpleSyncEngine {
     for (const target of this.activeTargets(targets)) {
       out.targets_checked++;
       try {
-        const adapter = await this.adapterFactory(target);
+        const effectiveTarget = normalizeTargetRootForApp(target, this.delegate.appId);
+        const adapter = await this.adapterFactory(effectiveTarget);
         const read = await this.migrator.readAuthWithLegacyFallback(adapter, this.delegate.appId);
         if (read.snapshot) out.merged += Number(await this.delegate.mergeAuthSnapshot(read.snapshot)) || 0;
       } catch (e) {
@@ -284,9 +286,10 @@ export class SimpleSyncEngine {
   private async openSession(target: SyncTargetConfig): Promise<TargetSession | SyncTargetRunResult> {
     const t0 = Date.now();
     try {
-      const adapter = await this.adapterFactory(target);
+      const effectiveTarget = normalizeTargetRootForApp(target, this.delegate.appId);
+      const adapter = await this.adapterFactory(effectiveTarget);
       const paths = buildAppSyncPaths(this.delegate.appId);
-      const endpointNorm = normalizeTargetEndpoint(target) || `${target.type}:${target.id}`;
+      const endpointNorm = normalizeTargetEndpoint(effectiveTarget) || `${effectiveTarget.type}:${effectiveTarget.id}`;
       const epHash = (await sha256Hex(endpointNorm)).slice(0, 12);
       const cacheScope = `${target.id}@${epHash}`;
       return {
@@ -527,7 +530,13 @@ export class SimpleSyncEngine {
   }
 
   private guardProtocol(manifest: RemoteAppManifest | null, target: SyncTargetConfig): void {
-    if (manifest && typeof manifest.min_compatible_client_protocol === 'number' && manifest.min_compatible_client_protocol > SIMPLE_SYNC_PROTOCOL_VERSION) {
+    // Only enforce v2 protocol guard on v2 manifests; legacy v1 manifests sitting in-place at `<appId>/manifest.json`
+    // (which may have min_compatible_client_protocol=99 set by earlier migrations) are handled by SimpleSyncMigrator.
+    const isV2 =
+      !!manifest &&
+      (manifest.schema === 'simple_sync_manifest_v2' ||
+        (typeof manifest.layout_version === 'number' && manifest.layout_version >= SIMPLE_SYNC_LAYOUT_VERSION));
+    if (isV2 && typeof manifest.min_compatible_client_protocol === 'number' && manifest.min_compatible_client_protocol > SIMPLE_SYNC_PROTOCOL_VERSION) {
       throw new SyncError({
         code: 'PROTOCOL_INCOMPATIBLE',
         message: `[${target.name}] 云端数据协议版本较新（需要客户端协议 ≥ ${manifest.min_compatible_client_protocol}），请先升级本应用后再同步`,
@@ -749,6 +758,10 @@ export class SimpleSyncEngine {
       index.updated_at = isoNow(now);
       await writeJson(adapter, paths.indexManifest, index);
     }
+    const isRemoteV2 =
+      !!remoteManifest &&
+      (remoteManifest.schema === 'simple_sync_manifest_v2' ||
+        (typeof remoteManifest.layout_version === 'number' && remoteManifest.layout_version >= SIMPLE_SYNC_LAYOUT_VERSION));
     const manifest: RemoteAppManifest = {
       schema: 'simple_sync_manifest_v2',
       app_id: paths.appId,
@@ -756,7 +769,10 @@ export class SimpleSyncEngine {
       app_version: delegate.appVersion,
       layout_version: SIMPLE_SYNC_LAYOUT_VERSION,
       protocol_version: SIMPLE_SYNC_PROTOCOL_VERSION,
-      min_compatible_client_protocol: Math.max(remoteManifest?.min_compatible_client_protocol ?? 0, SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL),
+      min_compatible_client_protocol: Math.max(
+        isRemoteV2 ? (remoteManifest?.min_compatible_client_protocol ?? 0) : 0,
+        SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL,
+      ),
       db_schema_version: delegate.dbSchemaVersion,
       privacy_mode: target.privacy_mode,
       last_device_id: delegate.deviceId,

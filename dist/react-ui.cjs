@@ -306,7 +306,7 @@ function TargetFields({ target, onPatch }) {
       ] });
   }
 }
-function TargetCard({ target, hook, features, editSaveMode, onSyncTarget, classNames, footer }) {
+function TargetCard({ target, appId, hook, features, editSaveMode, onSyncTarget, classNames, footer }) {
   const [open, setOpen] = react.useState(false);
   const [draft, setDraft] = react.useState(target);
   const [syncingOne, setSyncingOne] = react.useState(false);
@@ -346,11 +346,16 @@ function TargetCard({ target, hook, features, editSaveMode, onSyncTarget, classN
   const last = formatTime(target.last_synced_at);
   const showAttachments = features.attachments;
   const showPrivacy = features.privacyMode;
+  const effectiveDir = appId ? core_cjs.formatEffectiveSyncDir(activeTarget, appId) : "";
   return /* @__PURE__ */ jsxRuntime.jsxs("li", { className: cx("ssk-card", classNames?.card), "data-target-id": target.id, children: [
     /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "ssk-card-head", children: [
       /* @__PURE__ */ jsxRuntime.jsxs("div", { style: { minWidth: 0 }, children: [
         /* @__PURE__ */ jsxRuntime.jsx("p", { className: "ssk-card-name", children: target.name }),
-        /* @__PURE__ */ jsxRuntime.jsx("p", { className: "ssk-hint", style: { margin: "2px 0 4px", wordBreak: "break-all" }, children: formatEndpointSummary(target) }),
+        /* @__PURE__ */ jsxRuntime.jsx("p", { className: "ssk-hint", style: { margin: "2px 0 2px", wordBreak: "break-all" }, children: formatEndpointSummary(target) }),
+        effectiveDir ? /* @__PURE__ */ jsxRuntime.jsxs("p", { className: "ssk-hint", style: { margin: "0 0 4px", wordBreak: "break-all", opacity: 0.85 }, children: [
+          "\u6570\u636E\u76EE\u5F55\uFF1A",
+          effectiveDir
+        ] }) : null,
         /* @__PURE__ */ jsxRuntime.jsxs("div", { className: "ssk-meta", children: [
           /* @__PURE__ */ jsxRuntime.jsx("span", { className: "ssk-badge", children: core_cjs.getSyncTargetTypeLabel(target.type) }),
           target.provider && target.provider !== "custom" ? /* @__PURE__ */ jsxRuntime.jsx("span", { className: "ssk-badge", children: core_cjs.getSyncProviderLabel(target.provider) }) : null,
@@ -563,6 +568,7 @@ function SyncSettingsPanel(props) {
       TargetCard,
       {
         target: t,
+        appId: hookOptions.appId,
         hook,
         features,
         editSaveMode,

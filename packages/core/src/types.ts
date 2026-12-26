@@ -4,7 +4,7 @@
  * Zero Node.js or platform-specific dependencies.
  */
 
-export const SIMPLE_SYNC_KIT_VERSION = '1.0.0';
+export const SIMPLE_SYNC_KIT_VERSION = '1.0.4';
 export const SIMPLE_SYNC_LAYOUT_VERSION = 2;
 export const SIMPLE_SYNC_PROTOCOL_VERSION = 2;
 export const SIMPLE_SYNC_MIN_COMPATIBLE_PROTOCOL = 2;
@@ -195,6 +195,8 @@ export interface ISyncStorageAdapter {
   getFileConditional?(relPath: string, ifNoneMatch?: string): Promise<StorageReadResult>;
   putFile(relPath: string, data: Uint8Array, contentType?: string): Promise<{ etag?: string } | void>;
   deleteFile(relPath: string): Promise<void>;
+  /** Optional safe empty-directory removal used to tidy superseded migration directories. */
+  deleteDir?(relDir: string): Promise<void>;
   moveFile?(fromRelPath: string, toRelPath: string): Promise<boolean>;
   listFiles?(relDir?: string): Promise<StorageListEntry[]>;
 }
@@ -246,7 +248,7 @@ export interface LegacyJianzhangShardEnvelope {
 // 4. Unified Layout v2 Manifests & Migration Types
 // ============================================================
 
-export type LegacyLayoutKind = 'jianzhang' | 'jiankang' | 'none';
+export type LegacyLayoutKind = 'jianzhang' | 'jiankang' | 'v2_rename' | 'none';
 
 export interface RemoteRegistryAppEntry {
   app_id: string;
@@ -264,6 +266,8 @@ export interface RemoteRegistryFile {
 
 export interface MigrationRecord {
   from_layout: LegacyLayoutKind;
+  /** Relative prefix where legacy files resided (`''` for root, or `<app_id>` for in-place). */
+  legacy_source_prefix?: string;
   started_at: string;
   completed_at: string;
   grace_until: string;
@@ -313,6 +317,7 @@ export interface MigrationCheckpoint {
   schema: 'simple_sync_migration_checkpoint_v1';
   app_id: string;
   from_layout: LegacyLayoutKind;
+  source_prefix?: string;
   started_at: string;
   updated_at: string;
   auth_migrated: boolean;
