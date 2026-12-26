@@ -51,9 +51,9 @@ function mkTarget(id: string, patch: Partial<SyncTargetConfig> = {}): SyncTarget
 }
 
 class HarnessDelegate implements ISyncAppDelegate {
-  readonly appId = 'jiankang';
-  readonly appName = '简康';
-  readonly appVersion = '1.3.7';
+  readonly appId: string = 'jiankang';
+  readonly appName: string = '简康';
+  readonly appVersion: string = '1.3.7';
   readonly deviceId: string;
   username: string | null;
   members: Array<Record<string, unknown>>;
@@ -116,7 +116,7 @@ class HarnessDelegate implements ISyncAppDelegate {
       payload: entry.content,
     };
   }
-  mergeScopeShard(): number {
+  mergeScopeShard(_shard: SyncScopeShard): number {
     return 0;
   }
 }
